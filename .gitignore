@@ -1,0 +1,27 @@
+# Build products and local packaging
+/target/
+/setup/target/
+/dist/
+/shots/
+*.pdb
+*.exe
+*.msi
+*.zip
+*.log
+
+# Private projects, local settings and development tools
+*.scraft
+einstellungen.json
+/Bibliothek/
+.env
+.env.*
+.vscode/
+.idea/
+.vs/
+__pycache__/
+Thumbs.db
+Desktop.ini
+
+# Local comparison notes
+/MECHANICS.md
+/mechanics.json
