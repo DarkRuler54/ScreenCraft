@@ -1,6 +1,6 @@
 # ScreenCraft
 
-[Deutsch](README.md) · **English** · [Releases](https://github.com/DarkRuler54/ScreenCraft/releases) · [First screenshot](#take-your-first-screenshot) · [Privacy](#privacy) · [Changelog (German)](CHANGELOG.md)
+[Deutsch](README.md) · **English** · [Releases](https://github.com/DarkRuler54/ScreenCraft/releases) · [First screenshot](#take-your-first-screenshot) · [Privacy](#privacy) · [Changelog](CHANGELOG.md)
 
 **Free screen capture and image editing for Windows x64.** Press **Print Screen** to start a capture, then add arrows, text, or numbered steps in the editor. Save the result as an image or keep an editable project for later.
 
@@ -16,6 +16,8 @@ ScreenCraft runs locally, with no sign-in, purchase prompts, or telemetry. The i
 
 If another application already uses **Print Screen**, choose a different shortcut under **Bearbeiten → Einstellungen → Aufnahme** (Edit → Settings → Capture).
 
+If **Print Screen** opens the Windows Snipping Tool, press **Ctrl+Shift+C** from the ScreenCraft editor to start capturing. **Ctrl+N** opens the capture window. No changes to Windows settings are required.
+
 ![ScreenCraft capture window with presets and output options](docs/aufnahme.png)
 
 ## Features
@@ -25,6 +27,8 @@ If another application already uses **Print Screen**, choose a different shortcu
 - **Editing and annotation.** Add shapes, callouts, text, stamps, and highlights. Crop, resize, or apply effects to an image. Open **Mehr** (More) for additional tools.
 - **Animated GIFs.** Record a short sequence without sound, pause it, trim it, or extract individual frames. Recording stops at 3,000 stored frames or 512 MiB of image data, whichever comes first. Choose a smaller GIF width to record for longer.
 - **Export and project files.** Export to PNG, JPEG, BMP, GIF, TIFF, WebP, ICO, or TGA. The native `.scraft` format keeps objects editable. This version does not support MP4, audio, or PDF export.
+
+**Pixel selections.** Moving, cutting, or deleting a pixel selection that touches annotations merges the objects into the image. Press **Ctrl+Z** to restore the editable objects. You can also undo the removal of GIF frames.
 
 ## Privacy
 
@@ -50,7 +54,7 @@ cargo test --locked
 cargo test --manifest-path setup/Cargo.toml --release --locked
 ```
 
-The [build and release guide (German)](docs/FREIGABE.md) covers testing, source packaging, and unattended installation. The [changelog (German)](CHANGELOG.md) lists changes through version 1.1.1.
+The [build and release guide (German)](docs/FREIGABE.md) covers testing, source packaging, and unattended installation. The [changelog](CHANGELOG.md) lists changes through version 1.1.2.
 
 ## Contributing
 

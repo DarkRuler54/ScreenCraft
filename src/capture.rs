@@ -1,6 +1,7 @@
 //! Screen capture with the Windows GDI: screen grabs, window list for the hover highlight,
 //! scrolling capture, GIF video recording and the global hotkey.
 
+use crate::util::gif_frame_limit;
 use image::RgbaImage;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -12,6 +13,8 @@ use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
+
+const MAX_CAPTURE_BYTES: usize = 512 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ScreenRect {
@@ -48,6 +51,10 @@ pub fn cursor_pos() -> (i32, i32) {
 /// The monitor the mouse pointer is on.
 pub fn monitor_at_cursor() -> ScreenRect {
     let (x, y) = cursor_pos();
+    monitor_at(x, y)
+}
+
+pub fn monitor_at(x: i32, y: i32) -> ScreenRect {
     unsafe {
         let mon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
@@ -89,7 +96,7 @@ pub fn grab_rect(r: ScreenRect, with_cursor: bool) -> RgbaImage {
     let (w, h) = (r.w.max(1), r.h.max(1));
     let len = w as usize * h as usize * 4;
     let mut buf = Vec::<u8>::new();
-    if len > 512 * 1024 * 1024 || buf.try_reserve_exact(len).is_err() {
+    if len > MAX_CAPTURE_BYTES || buf.try_reserve_exact(len).is_err() {
         return RgbaImage::new(0, 0);
     }
     buf.resize(len, 0);
@@ -150,7 +157,7 @@ pub fn grab_rect(r: ScreenRect, with_cursor: bool) -> RgbaImage {
             return RgbaImage::new(0, 0);
         }
     }
-    for px in buf.chunks_exact_mut(4) {
+    for px in buf.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
         px[3] = 255;
     }
@@ -204,6 +211,13 @@ unsafe extern "system" fn enum_cb(h: HWND, lp: LPARAM) -> BOOL {
     let mut pid = 0u32;
     GetWindowThreadProcessId(h, Some(&mut pid));
     if pid == ctx.own_pid {
+        return TRUE;
+    }
+    // Explorer's desktop and wallpaper hosts can cover an entire monitor,
+    // but neither is a window the user chose to capture.
+    let mut name = [0; 32];
+    let n = GetClassNameW(h, &mut name) as usize;
+    if h == GetShellWindow() || name[..n].iter().copied().eq("WorkerW".encode_utf16()) {
         return TRUE;
     }
     let mut cloaked = 0u32;
@@ -355,8 +369,11 @@ fn row_sig(img: &RgbaImage, y: u32) -> u64 {
     let w = img.width();
     let mut h: u64 = 1469598103934665603;
     let step = (w / 64).max(1);
-    let mut x = 2;
-    while x < w.saturating_sub(18) {
+    // Ignore a scrollbar on wide selections, but never skip every sample
+    // when the user selected only a narrow column.
+    let mut x = if w > 20 { 2 } else { 0 };
+    let end = if w > 40 { w - 18 } else { w };
+    while x < end {
         let p = img.get_pixel(x, y).0;
         h = (h ^ (p[0] as u64 | (p[1] as u64) << 8 | (p[2] as u64) << 16))
             .wrapping_mul(1099511628211);
@@ -375,6 +392,8 @@ fn find_shift(prev: &[u64], cur: &[u64], top: usize, bottom: usize) -> Option<us
     for dy in 1..(hi - lo) {
         let mut total = 0;
         let mut miss = 0;
+        let mut matched = None;
+        let mut varied = false;
         let mut r = lo;
         while r + dy < hi {
             total += 1;
@@ -383,10 +402,13 @@ fn find_shift(prev: &[u64], cur: &[u64], top: usize, bottom: usize) -> Option<us
                 if miss * 50 > (hi - lo) {
                     break;
                 }
+            } else {
+                varied |= *matched.get_or_insert(cur[r]) != cur[r];
             }
             r += 1;
         }
-        if total >= 8 && miss * 50 <= total {
+        // A featureless margin alone cannot establish the offset.
+        if varied && total >= 8 && miss * 50 <= total {
             return Some(dy);
         }
     }
@@ -396,30 +418,37 @@ fn find_shift(prev: &[u64], cur: &[u64], top: usize, bottom: usize) -> Option<us
 /// Scrolling capture: scrolls the window under the rectangle with the mouse wheel and
 /// stitches the screens together until the content stops moving.
 pub fn scroll_capture(r: ScreenRect, cancel: Arc<AtomicBool>) -> RgbaImage {
-    unsafe {
-        let _ = SetCursorPos(r.x + r.w / 2, r.y + r.h / 2);
+    if unsafe { SetCursorPos(r.x + r.w / 2, r.y + r.h / 2) }.is_err() {
+        return RgbaImage::new(0, 0);
     }
     std::thread::sleep(Duration::from_millis(250));
-    let first = grab_rect(r, false);
+    stitch_scroll(grab_rect(r, false), || {
+        let (x, y) = cursor_pos();
+        if cancel.load(Ordering::Relaxed) || x < r.x || y < r.y || x >= r.x + r.w || y >= r.y + r.h
+        {
+            return None;
+        }
+        wheel(-3);
+        std::thread::sleep(Duration::from_millis(420));
+        Some(grab_rect(r, false))
+    })
+}
+
+fn stitch_scroll(first: RgbaImage, mut next: impl FnMut() -> Option<RgbaImage>) -> RgbaImage {
     if first.width() == 0 || first.height() == 0 {
         return first;
     }
     let h = first.height() as usize;
     let w = first.width();
     let mut prev_sigs: Vec<u64> = (0..h as u32).map(|y| row_sig(&first, y)).collect();
-    let mut prev_img = first.clone();
-    let mut strips: Vec<RgbaImage> = Vec::new();
+    let stride = w as usize * 4;
+    let mut pixels = first.into_raw();
     let mut header = 0usize;
     let mut footer = 0usize;
     let mut total_h = h;
     for i in 0..80 {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        wheel(-3);
-        std::thread::sleep(Duration::from_millis(420));
-        let cur = grab_rect(r, false);
-        if cur.dimensions() != first.dimensions() {
+        let Some(cur) = next() else { break };
+        if cur.dimensions() != (w, h as u32) {
             return RgbaImage::new(0, 0);
         }
         let sigs: Vec<u64> = (0..h as u32).map(|y| row_sig(&cur, y)).collect();
@@ -445,45 +474,62 @@ pub fn scroll_capture(r: ScreenRect, cancel: Arc<AtomicBool>) -> RgbaImage {
         let Some(dy) = find_shift(&prev_sigs, &sigs, header, footer) else {
             break;
         };
-        let y0 = (h - footer - dy) as u32;
-        strips.push(image::imageops::crop_imm(&cur, 0, y0, w, dy as u32).to_image());
-        total_h += dy;
-        prev_sigs = sigs;
-        prev_img = cur;
-        if total_h > 32000 {
+        if total_h + dy > 32_000 || (total_h + dy) * stride > MAX_CAPTURE_BYTES {
             break;
         }
+        // Replace the previous fixed footer with the new strip and current
+        // footer. Keeping one buffer avoids duplicating the full stitched page.
+        if pixels.try_reserve_exact(dy * stride).is_err() {
+            return RgbaImage::new(0, 0);
+        }
+        pixels.truncate((total_h - footer) * stride);
+        pixels.extend_from_slice(&cur.as_raw()[(h - footer - dy) * stride..]);
+        total_h += dy;
+        prev_sigs = sigs;
     }
-    // assemble: first screen without its footer, the new strips, then the footer
-    let mut out = RgbaImage::new(w, total_h as u32);
-    image::imageops::overlay(
-        &mut out,
-        &image::imageops::crop_imm(&first, 0, 0, w, (h - footer) as u32).to_image(),
-        0,
-        0,
-    );
-    let mut y = (h - footer) as i64;
-    for s in &strips {
-        image::imageops::overlay(&mut out, s, 0, y);
-        y += s.height() as i64;
+    RgbaImage::from_raw(w, total_h as u32, pixels).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod scrolling_tests {
+    use super::*;
+
+    fn page(width: u32, height: u32, offset: u32) -> RgbaImage {
+        RgbaImage::from_fn(width, height, |x, y| {
+            let row = if y < 4 {
+                250
+            } else if y >= height - 3 {
+                251
+            } else {
+                (offset + y) as u8
+            };
+            image::Rgba([row, x as u8, 0, 255])
+        })
     }
-    if footer > 0 {
-        image::imageops::overlay(
-            &mut out,
-            &image::imageops::crop_imm(&prev_img, 0, (h - footer) as u32, w, footer as u32)
-                .to_image(),
-            0,
-            y,
-        );
+
+    #[test]
+    fn scroll_keeps_one_header_and_footer_and_stops_at_repeated_page() {
+        for width in [4, 17, 20, 40, 350] {
+            let mut offsets = [10, 22, 32, 32, 42].into_iter();
+            let img = stitch_scroll(page(width, 48, 0), || {
+                offsets.next().map(|offset| page(width, 48, offset))
+            });
+            assert_eq!(img, page(width, 80, 0));
+            assert_eq!(offsets.next(), Some(42));
+        }
     }
-    out
+
+    #[test]
+    fn blank_margins_do_not_prove_a_scroll_overlap() {
+        let mut a = [1; 32];
+        let mut b = [2; 32];
+        a[22..].fill(0);
+        b[..10].fill(0);
+        assert_eq!(find_shift(&a, &b, 0, 0), None);
+    }
 }
 
 // ------------------------------------------------------------------ GIF video recording
-
-/// Maximum decoded size per session. The editor keeps the individual frames in RAM.
-const MAX_GIF_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_GIF_FRAMES: usize = 3000;
 
 type Frames = Vec<(RgbaImage, u16)>;
 
@@ -549,13 +595,13 @@ fn frame_size(rect: ScreenRect, max_width: u32) -> (u32, u32) {
     (width, height)
 }
 
-fn frame_limit((width, height): (u32, u32)) -> usize {
-    (MAX_GIF_BYTES / (u64::from(width) * u64::from(height) * 4)) as usize
-}
-
-fn frame_delay(duration: Duration) -> u16 {
-    // GIF stores delays in hundredths of a second.
-    ((duration.as_millis() + 5) / 10).clamp(2, u16::MAX as u128) as u16
+fn frame_delay(elapsed: Duration, encoded: &mut Duration) -> u16 {
+    // Round the timeline, carrying fractions of a hundredth across frames.
+    // Rounding each 30 fps interval independently would shorten the GIF by 10%.
+    let remaining = elapsed.saturating_sub(*encoded);
+    let delay = ((remaining.as_millis() + 5) / 10).clamp(2, u16::MAX as u128) as u16;
+    *encoded += Duration::from_millis(u64::from(delay) * 10);
+    delay
 }
 
 fn finish_recording(frames: Frames, path: Option<PathBuf>, limited: bool) -> Recording {
@@ -629,13 +675,12 @@ fn record_with(
     let count = frames.clone();
     let started = Instant::now();
     let (w, h) = frame_size(rect, max_width);
-    let limit = frame_limit((w, h)).min(MAX_GIF_FRAMES);
+    let limit = gif_frame_limit((w, h));
     std::thread::spawn(move || {
         let result = (|| -> Result<Option<Recording>, String> {
             if rect.w <= 0
                 || rect.h <= 0
                 || rect.w as i64 * rect.h as i64 > 32 * 1024 * 1024
-                || h > u16::MAX as u32
                 || limit < 1
             {
                 return Err(
@@ -645,6 +690,7 @@ fn record_with(
             let interval = Duration::from_secs_f64(1.0 / fps.clamp(2, 30) as f64);
             let mut next = started;
             let mut last_time = Duration::ZERO;
+            let mut encoded = Duration::ZERO;
             let mut paused = false;
             let mut paused_total = Duration::ZERO;
             let mut images: Frames = Vec::new();
@@ -662,6 +708,24 @@ fn record_with(
                             let time = now.duration_since(started).saturating_sub(paused_total);
                             let mut img = next_image();
                             if img.dimensions() != (rect.w as u32, rect.h as u32) {
+                                // The source may disappear mid-recording. Recover only the
+                                // complete frames, and never write a partial clip automatically.
+                                if commands
+                                    .try_iter()
+                                    .any(|cmd| matches!(cmd, Control::Cancel))
+                                {
+                                    return Ok(None);
+                                }
+                                if let Some((_, delay)) = images.last_mut() {
+                                    *delay = frame_delay(time, &mut encoded);
+                                    return Ok(Some(Recording {
+                                        frames: images,
+                                        path: None,
+                                        warning: Some(
+                                            "Bildschirmaufnahme unterbrochen. Bisherige Bilder im Editor geöffnet. Bitte das GIF speichern.".into()
+                                        ),
+                                    }));
+                                }
                                 return Err("Bildschirm konnte nicht aufgenommen werden".into());
                             }
                             if img.dimensions() != (w, h) {
@@ -680,9 +744,10 @@ fn record_with(
                                 if *prev == img && elapsed < Duration::from_secs(650) {
                                     continue;
                                 }
-                                *delay = frame_delay(elapsed);
+                                *delay = frame_delay(time, &mut encoded);
                             }
-                            images.push((img, frame_delay(interval)));
+                            // The delay becomes known at the next change or on stop.
+                            images.push((img, 0));
                             count.store(images.len(), Ordering::Relaxed);
                             last_time = time;
                             continue;
@@ -699,7 +764,7 @@ fn record_with(
                     Control::Cancel => return Ok(None),
                     Control::Stop(duration) => {
                         let (_, delay) = images.last_mut().ok_or("Keine Bilder aufgenommen")?;
-                        *delay = frame_delay(duration.saturating_sub(last_time));
+                        *delay = frame_delay(duration, &mut encoded);
                         let limited = images.len() >= limit;
                         return Ok(Some(finish_recording(images, path, limited)));
                     }
@@ -732,9 +797,25 @@ mod recording_tests {
         };
         let size = frame_size(source, 1280);
         assert_eq!(size, (1280, 720));
-        assert_eq!(frame_limit(size), 145);
-        assert_eq!(frame_delay(Duration::from_millis(100)), 10);
-        assert_eq!(frame_delay(Duration::ZERO), 2);
+        assert_eq!(gif_frame_limit(size), 145);
+        let mut encoded = Duration::ZERO;
+        assert_eq!(frame_delay(Duration::from_millis(100), &mut encoded), 10);
+        assert_eq!(frame_delay(Duration::from_millis(100), &mut encoded), 2);
+    }
+
+    #[test]
+    fn gif_timeline_keeps_ten_seconds_at_every_supported_frame_rate() {
+        for fps in 2..=30 {
+            let mut encoded = Duration::ZERO;
+            let mut ticks = 0u32;
+            for frame in 1..=fps * 10 {
+                let elapsed = Duration::from_secs_f64(f64::from(frame) / f64::from(fps));
+                let delay = frame_delay(elapsed, &mut encoded);
+                assert!(delay >= 2);
+                ticks += u32::from(delay);
+            }
+            assert_eq!(ticks, 1000, "{fps} fps");
+        }
     }
 
     #[test]
@@ -744,6 +825,47 @@ mod recording_tests {
         assert_eq!(result.frames.len(), 1);
         assert!(result.path.is_none());
         assert!(result.warning.is_some());
+    }
+
+    #[test]
+    fn interrupted_recording_preserves_only_completed_frames_unless_discarded() {
+        let rect = ScreenRect {
+            w: 12,
+            h: 10,
+            ..Default::default()
+        };
+        let dir = crate::util::test_dir("record-interrupted");
+        let path = dir.join("video.gif");
+        let timeout = Duration::from_secs(3);
+        for discard in [false, true] {
+            let (started, wait) = mpsc::channel();
+            let (release, resume) = mpsc::channel();
+            let mut index = 0;
+            let recorder = record_with(rect, 30, Some(path.clone()), 1280, move || {
+                index += 1;
+                if index == 3 {
+                    started.send(()).unwrap();
+                    resume.recv_timeout(timeout).unwrap();
+                    RgbaImage::default()
+                } else {
+                    RgbaImage::from_pixel(12, 10, image::Rgba([index, 0, 0, 255]))
+                }
+            });
+            wait.recv_timeout(timeout).unwrap();
+            if discard {
+                recorder.finish(true);
+            }
+            release.send(()).unwrap();
+            let result = recorder.done.recv_timeout(timeout).unwrap().unwrap();
+            assert!(!path.exists());
+            assert_eq!(result.is_none(), discard);
+            if let Some(clip) = result {
+                assert!(clip.path.is_none() && clip.warning.is_some());
+                assert_eq!(clip.frames.len(), 2);
+                assert!(clip.frames.iter().all(|(_, delay)| *delay >= 2));
+            }
+        }
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

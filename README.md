@@ -1,5 +1,7 @@
 # ScreenCraft
 
+**Deutsch** · [English](README.en.md) · [Releases](https://github.com/DarkRuler54/ScreenCraft/releases) · [Changelog](CHANGELOG.md)
+
 **Kostenlose Bildschirmaufnahme und Bildbearbeitung für Windows x64.** ScreenCraft arbeitet lokal, ohne Anmeldung, Kaufhinweise oder Telemetrie. Mit der Druck-Taste lässt sich eine Aufnahme starten. Im Editor kannst du Pfeile, Text und nummerierte Schritte ergänzen und das Ergebnis direkt als Bild speichern.
 
 ![ScreenCraft mit leerem Editor nach dem Start](docs/editor.png)
@@ -10,6 +12,8 @@
 2. Öffne ScreenCraft und klicke oben rechts auf **Aufnahme**. Wähle **Bild** und **Bereich**, drücke den roten Knopf und ziehe mit der Maus einen Rahmen. Falls die Druck-Taste bereits belegt ist, kannst du unter **Bearbeiten → Einstellungen → Aufnahme** ein anderes Kürzel wählen.
 3. Mit **Bild im Editor anzeigen** erscheint deine Aufnahme im Vordergrund. Ergänze einen Pfeil und öffne mit **Strg+Umschalt+S** die Dateiauswahl. Wähle PNG zum Weitergeben oder ein ScreenCraft-Projekt für spätere Änderungen.
 
+Öffnet **Druck** stattdessen das Windows-Snipping-Tool, starte die Aufnahme im ScreenCraft-Editor mit **Strg+Umschalt+C**. Mit **Strg+N** öffnest du das Aufnahmefenster. Du musst dafür keine Windows-Einstellungen ändern.
+
 ![Aufnahmefenster mit Voreinstellungen und Ausgabeoptionen](docs/aufnahme.png)
 
 ## Was ScreenCraft kann
@@ -19,6 +23,8 @@
 - Formen, Legenden, Text, Stempel und Markierungen einfügen. Bilder zuschneiden, skalieren und mit Effekten bearbeiten. Weitere Werkzeuge stehen unter **Mehr**.
 - Kurze Abläufe als animiertes GIF ohne Ton aufnehmen, pausieren, kürzen und Einzelbilder übernehmen. Die Aufnahme stoppt bei 3.000 gespeicherten Bildern oder 512 MiB Bilddaten. Eine kleinere GIF-Breite erlaubt längere Aufnahmen.
 - PNG, JPEG, BMP, GIF, TIFF, WebP, ICO und TGA exportieren. Das eigene Format `.scraft` erhält die bearbeitbaren Objekte. MP4, Audio und PDF-Export sind nicht enthalten.
+
+**Arbeiten mit Auswahlen.** Wenn du einen Pixelbereich verschiebst, ausschneidest oder löschst und er Markierungen berührt, verbindet ScreenCraft die Objekte mit dem Bild. **Strg+Z** stellt die bearbeitbaren Objekte wieder her. Auch das Entfernen von Bildern aus einem GIF lässt sich rückgängig machen.
 
 ## Datenschutz
 
@@ -38,7 +44,7 @@ cargo test --locked
 cargo test --manifest-path setup/Cargo.toml --release --locked
 ```
 
-[Build und Freigabe](docs/FREIGABE.md) beschreibt die Prüfungen, den Aufbau des Quellpakets und die unbeaufsichtigte Installation. Die [Versionshinweise](CHANGELOG.md) fassen die Änderungen bis Version 1.1.1 zusammen.
+[Build und Freigabe](docs/FREIGABE.md) beschreibt die Prüfungen, den Aufbau des Quellpakets und die unbeaufsichtigte Installation. Die [Versionshinweise](CHANGELOG.md) fassen die Änderungen bis Version 1.1.2 zusammen.
 
 ## Mitmachen
 

@@ -19,12 +19,7 @@ pub enum Msg {
     Grabbed(Grab, CaptureOpts),
     ScrollDone(RgbaImage, CaptureOpts),
     OcrDone(Result<String, String>),
-    Saved {
-        id: u64,
-        rev: u64,
-        result: Result<RgbaImage, String>,
-    },
-    LibThumb(PathBuf, RgbaImage),
+    LibThumb(u64, PathBuf, Option<RgbaImage>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -156,11 +151,13 @@ pub struct App {
     pub checker: Option<TextureHandle>,
     pub thumbs: HashMap<u64, (u64, TextureHandle)>,
     pub preview_cache: HashMap<String, TextureHandle>,
-    pub saving: HashMap<u64, std::thread::JoinHandle<()>>,
+    pub saving: HashMap<u64, crate::storage::LibrarySave>,
     // library
     pub lib_entries: Vec<util::LibEntry>,
     pub lib_thumbs: HashMap<PathBuf, TextureHandle>,
     pub lib_requested: std::collections::HashSet<PathBuf>,
+    pub lib_generation: u64,
+    pub lib_in_flight: usize,
     pub lib_filter: u8,
     pub lib_search: String,
     pub lib_dirty: bool,
@@ -266,6 +263,8 @@ impl App {
             lib_entries: Vec::new(),
             lib_thumbs: HashMap::new(),
             lib_requested: Default::default(),
+            lib_generation: 0,
+            lib_in_flight: 0,
             lib_filter: 0,
             lib_search: String::new(),
             lib_dirty: true,
@@ -378,32 +377,38 @@ impl App {
     pub fn switch_doc(&mut self, i: usize) {
         if i < self.docs.len() {
             self.cur = Some(i);
-            self.selected = None;
-            self.editing_text = None;
-            self.clear_pixsel();
-            self.crop = None;
-            self.poly.clear();
-            self.drag = Drag::None;
+            self.reset_edit_state();
             self.fit_pending = true;
             self.page = Page::Editor;
-            if self.tool == Tool::Crop {
-                let (w, h) = (self.docs[i].w() as f32, self.docs[i].h() as f32);
-                self.crop = Some([0.0, 0.0, w, h]);
-            }
         }
+    }
+
+    fn reset_edit_state(&mut self) {
+        self.selected = None;
+        self.editing_text = None;
+        self.text_focus = false;
+        self.last_prop_edit = Instant::now() - Duration::from_secs(10);
+        self.clear_pixsel();
+        self.drag = Drag::None;
+        self.cut_preview = None;
+        self.sel_preview = None;
+        self.poly.clear();
+        self.crop = self
+            .doc()
+            .filter(|d| self.tool == Tool::Crop && d.kind == DocKind::Image)
+            .map(|d| [0.0, 0.0, d.w() as f32, d.h() as f32]);
     }
 
     pub fn forget_doc(&mut self, i: usize) {
         let id = self.docs.remove(i).id;
         self.thumbs.remove(&id);
         self.gif.remove(&id);
+        if let Some(active) = self.cur.filter(|&active| active != i) {
+            self.cur = Some(if active > i { active - 1 } else { active });
+            return;
+        }
         self.cur = None;
-        self.selected = None;
-        self.editing_text = None;
-        self.clear_pixsel();
-        self.drag = Drag::None;
-        self.crop = None;
-        self.poly.clear();
+        self.reset_edit_state();
         self.tex = None;
         self.base_cache = None;
         self.layer_cache = None;
@@ -466,6 +471,7 @@ impl App {
         if let Some(i) = self.docs.iter().position(|d| {
             d.external_path.as_ref() == Some(&p)
                 || (in_lib
+                    && matches!(ext.as_str(), "scraft" | "gif")
                     && d.lib_path == p.with_extension("")
                     && (d.kind == DocKind::Gif) == (ext == "gif"))
         }) {
@@ -567,6 +573,10 @@ impl App {
             self.set_status("Die Zwischenablage enthält kein Bild");
             return;
         };
+        self.paste_image(img);
+    }
+
+    pub(crate) fn paste_image(&mut self, img: RgbaImage) {
         let can_place = self
             .doc()
             .map(|d| d.kind == DocKind::Image)
@@ -576,6 +586,9 @@ impl App {
             self.add_doc(img, None);
             return;
         }
+        self.set_tool(Tool::Move);
+        self.clear_pixsel();
+        self.editing_text = None;
         let (dw, dh) = {
             let d = self.doc().unwrap();
             (d.w() as f32, d.h() as f32)
@@ -599,7 +612,6 @@ impl App {
         d.touch();
         let n = d.objs.len() - 1;
         self.selected = Some(n);
-        self.tool = Tool::Move;
     }
 
     pub fn save_as(&mut self) {
@@ -634,6 +646,8 @@ impl App {
     }
 
     pub fn write_to(&mut self, path: PathBuf) {
+        let Some(i) = self.cur else { return };
+        self.wait_for_save(i);
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
@@ -644,8 +658,21 @@ impl App {
             self.set_status("Bitte eine passende Dateiendung wählen");
             return;
         }
+        if self.docs.iter().enumerate().any(|(index, other)| {
+            index != i && other.external_path.as_deref() == Some(path.as_path())
+        }) {
+            self.set_status("Diese Datei ist bereits in einem anderen Dokument geöffnet.");
+            return;
+        }
+        let in_library = path.parent() == Some(self.settings.library().as_path());
         let res = if d.kind == DocKind::Gif {
             util::save_gif(&d.gif_frames, &path)
+        } else if in_library
+            && ext == "scraft"
+            && d.lib_path == path.with_extension("")
+            && path.with_extension("png").is_file()
+        {
+            util::save_library_image(&d.lib_path, &d.base, &d.objs).map(|_| ())
         } else if ext == "scraft" {
             util::save_project(&path, &d.base, &d.objs)
         } else {
@@ -660,6 +687,7 @@ impl App {
         match res {
             Ok(_) => {
                 self.set_status(format!("Gespeichert: {}", path.display()));
+                self.lib_dirty |= in_library;
                 if let Some(d) = self.doc_mut() {
                     d.saved_rev = d.rev;
                     d.external_path = Some(path);
@@ -707,10 +735,7 @@ impl App {
         d.base = Arc::new(out);
         d.objs.clear();
         d.touch_base();
-        self.selected = None;
-        self.editing_text = None;
-        self.clear_pixsel();
-        self.crop = None;
+        self.reset_edit_state();
         self.fit_pending = true;
     }
 
@@ -733,25 +758,24 @@ impl App {
     }
 
     pub fn undo(&mut self) {
-        self.editing_text = None;
-        self.selected = None;
-        self.clear_pixsel();
-        if let Some(d) = self.doc_mut() {
-            let size = (d.w(), d.h());
-            if d.undo() && size != (d.w(), d.h()) {
-                self.fit_pending = true;
-            }
-        }
+        self.restore_history(false);
     }
     pub fn redo(&mut self) {
-        self.editing_text = None;
-        self.selected = None;
-        self.clear_pixsel();
-        if let Some(d) = self.doc_mut() {
-            let size = (d.w(), d.h());
-            if d.redo() && size != (d.w(), d.h()) {
-                self.fit_pending = true;
+        self.restore_history(true);
+    }
+
+    fn restore_history(&mut self, redo: bool) {
+        let Some(d) = self.doc_mut() else { return };
+        let size = (d.w(), d.h());
+        let changed = if redo { d.redo() } else { d.undo() };
+        if changed {
+            let id = d.id;
+            let is_gif = d.kind == DocKind::Gif;
+            self.fit_pending |= size != (d.w(), d.h());
+            if is_gif {
+                self.gif.remove(&id);
             }
+            self.reset_edit_state();
         }
     }
 
@@ -770,6 +794,7 @@ impl App {
     // ------------------------------------------------------------------ frame
 
     fn handle_messages(&mut self, ctx: &Context) {
+        self.finish_library_saves();
         while let Ok(ev) = self.hk_rx.try_recv() {
             match ev {
                 HotkeyEvent::Pressed => {
@@ -814,37 +839,12 @@ impl App {
                         Err(e) => self.dialogs.ocr = Some(e),
                     }
                 }
-                Msg::Saved { id, rev, result } => {
-                    self.saving.remove(&id);
-                    let Some(d) = self.docs.iter_mut().find(|d| d.id == id) else {
-                        continue;
-                    };
-                    self.lib_dirty = true;
-                    match result {
-                        Ok(t) => {
-                            d.saved_rev = d.saved_rev.max(rev);
-                            self.lib_thumbs.clear();
-                            self.lib_requested.clear();
-                            let tex = ctx.load_texture(
-                                format!("thumb{}", id),
-                                util::to_color_image(&t),
-                                egui::TextureOptions::LINEAR,
-                            );
-                            self.thumbs.insert(id, (rev, tex));
-                        }
-                        Err(e) => {
-                            self.settings.auto_library = false;
-                            self.settings_dirty = true;
-                            self.set_status(format!(
-                                "Bibliothek nicht verfügbar. Automatik aus. {e}"
-                            ));
-                        }
-                    }
-                }
-                Msg::LibThumb(p, img) => {
-                    if !self.lib_requested.contains(&p) {
+                Msg::LibThumb(generation, p, img) => {
+                    self.lib_in_flight = self.lib_in_flight.saturating_sub(1);
+                    if generation != self.lib_generation || !self.lib_requested.contains(&p) {
                         continue;
                     }
+                    let Some(img) = img else { continue };
                     let tex = ctx.load_texture(
                         format!("lib{}", p.display()),
                         util::to_color_image(&img),
@@ -887,8 +887,8 @@ impl App {
                 UiTheme::System => egui::ThemePreference::System,
             }
         });
-        ctx.style_mut_of(egui::Theme::Dark, |s| crate::style::spacing(s));
-        ctx.style_mut_of(egui::Theme::Light, |s| crate::style::spacing(s));
+        ctx.style_mut_of(egui::Theme::Dark, crate::style::spacing);
+        ctx.style_mut_of(egui::Theme::Light, crate::style::spacing);
     }
 
     fn screenshot_step(&mut self, ctx: &Context) {
@@ -922,8 +922,12 @@ impl App {
         }
     }
 
-    fn keyboard(&mut self, ctx: &Context) {
-        if ctx.wants_keyboard_input() || self.overlay.is_some() {
+    pub(crate) fn keyboard(&mut self, ctx: &Context) {
+        let image_paste = crate::IMAGE_PASTE.take() == Some(self.hwnd);
+        if ctx.wants_keyboard_input()
+            || self.overlay.is_some()
+            || self.dialogs.confirm_delete.is_some()
+        {
             return;
         }
         let (z, y, c, v, x, s, shift, del, esc, enter, o, a, plus, minus, zero, n, arrows) = ctx
@@ -933,9 +937,9 @@ impl App {
                     cmd && i.key_pressed(egui::Key::Z) && !i.modifiers.shift,
                     cmd && (i.key_pressed(egui::Key::Y)
                         || (i.key_pressed(egui::Key::Z) && i.modifiers.shift)),
-                    cmd && i.key_pressed(egui::Key::C),
-                    cmd && i.key_pressed(egui::Key::V),
-                    cmd && i.key_pressed(egui::Key::X),
+                    (cmd && i.key_pressed(egui::Key::C)) || i.events.contains(&egui::Event::Copy),
+                    (cmd && i.key_pressed(egui::Key::V)) || image_paste,
+                    (cmd && i.key_pressed(egui::Key::X)) || i.events.contains(&egui::Event::Cut),
                     cmd && i.key_pressed(egui::Key::S),
                     i.modifiers.shift,
                     i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
@@ -955,11 +959,22 @@ impl App {
                     ),
                 )
             });
-        let cap_shortcut =
-            ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::C));
+        let cap_shortcut = c && shift;
         if cap_shortcut {
             let opts = self.settings.capture.clone();
             self.start_capture(ctx, opts);
+            return;
+        }
+        if self.page != Page::Editor {
+            if o {
+                self.open_dialog();
+            }
+            if n {
+                self.capture_open = true;
+            }
+            if v {
+                self.paste();
+            }
             return;
         }
         if z {
@@ -990,21 +1005,29 @@ impl App {
         if n {
             self.capture_open = true;
         }
-        if a && self.page == Page::Editor {
+        if a {
             self.select_all_pixels();
         }
-        if del && self.page == Page::Editor {
+        if del {
             self.delete_selected();
         }
         if esc {
-            self.finish_poly();
-            self.editing_text = None;
-            self.selected = None;
-            self.clear_pixsel();
+            if matches!(
+                self.drag,
+                Drag::Create { .. }
+                    | Drag::Move { .. }
+                    | Drag::Handle { .. }
+                    | Drag::Pen { .. }
+                    | Drag::Eraser { .. }
+            ) {
+                if let Some(d) = self.doc_mut() {
+                    d.discard_change();
+                }
+            }
+            self.reset_edit_state();
             if self.tool == Tool::Crop {
                 self.set_tool(Tool::Arrow);
             }
-            self.drag = Drag::None;
         }
         if enter {
             if self.tool == Tool::Crop {
@@ -1045,7 +1068,7 @@ impl App {
             let recent = self.last_prop_edit.elapsed() < Duration::from_millis(800);
             if let Some(doc) = self.doc_mut() {
                 if i < doc.objs.len() {
-                    if !recent {
+                    if !recent || !doc.dirty() || !doc.redo.is_empty() {
                         doc.checkpoint();
                     }
                     doc.objs[i].translate(dv);
@@ -1096,7 +1119,7 @@ impl App {
     }
     pub fn zoom_at(&mut self, k: f32, at: egui::Pos2) {
         let old = self.zoom;
-        self.zoom = (self.zoom * k).clamp(0.05, 16.0);
+        self.zoom = (self.zoom * k).clamp(0.001, 16.0);
         let real = self.zoom / old;
         let origin = self.canvas_rect.min + self.pan;
         let rel = at - origin;
@@ -1114,6 +1137,7 @@ impl eframe::App for App {
         self.screenshot_step(ctx);
 
         if self.rec.is_some() {
+            crate::IMAGE_PASTE.take();
             if ctx.input(|i| i.viewport().close_requested()) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
@@ -1175,6 +1199,7 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(30));
         }
         if self.dialogs.ocr_busy
+            || !self.saving.is_empty()
             || (self.settings.auto_library
                 && self
                     .docs

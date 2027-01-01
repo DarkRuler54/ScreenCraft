@@ -86,6 +86,7 @@ impl ShareTo {
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
+#[serde(default)]
 pub struct CaptureOpts {
     pub mode: CapMode,
     pub selection: SelMode,
@@ -329,15 +330,19 @@ impl Settings {
     fn read_from(dir: &std::path::Path) -> Self {
         let mut settings: Self = std::fs::read_to_string(dir.join("einstellungen.json"))
             .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
             .unwrap_or_default();
         settings.quick_theme = settings.quick_theme.min(crate::themes::THEMES.len() - 1);
         settings.gif_max_width = settings.gif_max_width.clamp(320, 3840);
+        settings.jpeg_quality = settings.jpeg_quality.clamp(10, 100);
         for opts in std::iter::once(&mut settings.capture)
             .chain(settings.presets.iter_mut().map(|p| &mut p.opts))
         {
             opts.delay = opts.delay.clamp(1, 60);
             opts.fps = opts.fps.clamp(2, 30);
+            if !SelMode::for_mode(opts.mode).contains(&opts.selection) {
+                opts.selection = SelMode::Region;
+            }
         }
         settings
     }
@@ -372,6 +377,28 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn older_capture_profiles_keep_preferences_and_normalize_ranges() {
+        let dir = crate::util::test_dir("profiles");
+        let path = dir.join("einstellungen.json");
+        let data = r#"{"theme":"Light","hotkey":"None","capture":{"mode":"Image","selection":"Window","fps":0},
+            "jpeg_quality":255, "presets":[{"name":"Archiv","opts":{"mode":"Video","selection":"File","delay":999}}]}"#;
+        std::fs::write(&path, format!("\u{feff}{data}")).unwrap();
+        let cfg = Settings::read_from(&dir);
+        assert_eq!(cfg.theme, UiTheme::Light);
+        assert_eq!(cfg.hotkey, Hotkey::None);
+        assert!(cfg.capture.preview && !cfg.capture.clipboard && !cfg.auto_library);
+        assert_eq!(
+            (cfg.capture.selection, cfg.capture.fps),
+            (SelMode::Window, 2)
+        );
+        assert_eq!(cfg.jpeg_quality, 100);
+        assert_eq!(cfg.presets[0].opts.selection, SelMode::Region);
+        assert_eq!(cfg.presets[0].opts.delay, 60);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn private_defaults_and_local_roundtrip() {
         let mut s = Settings::default();

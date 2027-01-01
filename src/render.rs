@@ -12,7 +12,7 @@ use tiny_skia::*;
 
 pub fn to_pixmap(img: &RgbaImage) -> Pixmap {
     let mut data = img.as_raw().clone();
-    for px in data.chunks_exact_mut(4) {
+    for px in data.as_chunks_mut::<4>().0 {
         let a = px[3] as u16;
         if a < 255 {
             px[0] = ((px[0] as u16 * a + 127) / 255) as u8;
@@ -26,7 +26,13 @@ pub fn to_pixmap(img: &RgbaImage) -> Pixmap {
 
 pub fn from_pixmap(pm: &Pixmap) -> RgbaImage {
     let mut out = RgbaImage::new(pm.width(), pm.height());
-    for (dst, src) in out.as_mut().chunks_exact_mut(4).zip(pm.pixels()) {
+    for (dst, src) in out
+        .as_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(pm.pixels())
+    {
         let c = src.demultiply();
         dst[0] = c.red();
         dst[1] = c.green();
@@ -732,7 +738,7 @@ pub fn average_color(base: &Pixmap, r: R) -> Col {
     for y in y0..y1 {
         for x in x0..x1 {
             k += 1;
-            if k % step != 0 {
+            if !k.is_multiple_of(step) {
                 continue;
             }
             if let Some(p) = base.pixel(x, y) {
@@ -1251,7 +1257,9 @@ pub fn draw_obj_raw(pm: &mut Pixmap, obj: &Obj, base: &Pixmap, ox: f32, oy: f32)
         ObjKind::Step { c, label } => {
             let d = st.step_size.max(8.0);
             let (cx, cy) = (c[0] + ox, c[1] + oy);
-            let rect = Rect::from_xywh(cx - d / 2.0, cy - d / 2.0, d, d).unwrap();
+            let Some(rect) = Rect::from_xywh(cx - d / 2.0, cy - d / 2.0, d, d) else {
+                return;
+            };
             let body = match st.step_style {
                 StepStyle::Circle | StepStyle::CirclePointed => {
                     PathBuilder::from_circle(cx, cy, d / 2.0)
@@ -1316,17 +1324,28 @@ pub fn draw_obj_raw(pm: &mut Pixmap, obj: &Obj, base: &Pixmap, ox: f32, oy: f32)
         }
         ObjKind::Blur { r } => {
             let n = norm(*r);
-            let (x, y) = (n[0].floor() as i32, n[1].floor() as i32);
-            let (w, h) = ((rw(n).ceil() as u32).max(1), (rh(n).ceil() as u32).max(1));
             match st.blur {
                 BlurKind::Solid => {
-                    if let Some(rect) = rect_of(*r, ox, oy) {
+                    // Cover every touched pixel, including fractional edges at non-integer zoom.
+                    let cover = [n[0].floor(), n[1].floor(), n[2].ceil(), n[3].ceil()];
+                    if let Some(rect) = rect_of(cover, ox, oy) {
                         let mut c = st.bg;
                         c[3] = 255;
-                        pm.fill_rect(rect, &paint(c), id, None);
+                        let mut fill = paint(c);
+                        fill.anti_alias = false;
+                        pm.fill_rect(rect, &fill, id, None);
                     }
                 }
                 BlurKind::Smooth | BlurKind::Pixelate => {
+                    // A drag at a very small zoom can run far beyond the image.
+                    // Only allocate the part of the sample that intersects it.
+                    let (x, y) = (n[0].floor().max(0.) as i32, n[1].floor().max(0.) as i32);
+                    let right = (n[2].ceil() as u32).min(base.width());
+                    let bottom = (n[3].ceil() as u32).min(base.height());
+                    if x as u32 >= right || y as u32 >= bottom {
+                        return;
+                    }
+                    let (w, h) = (right - x as u32, bottom - y as u32);
                     let margin = 24i32;
                     let Some(mut sub) = sub_pixmap(
                         base,
@@ -1375,9 +1394,11 @@ pub fn draw_obj_raw(pm: &mut Pixmap, obj: &Obj, base: &Pixmap, ox: f32, oy: f32)
                 1.0,
                 t,
             );
-            let mut p = Paint::default();
-            p.shader = shader;
-            p.anti_alias = true;
+            let p = Paint {
+                shader,
+                anti_alias: true,
+                ..Default::default()
+            };
             let shape = if st.shape == ShapeKind::Ellipse {
                 ShapeKind::Ellipse
             } else {
@@ -1431,8 +1452,10 @@ pub fn draw_obj_raw(pm: &mut Pixmap, obj: &Obj, base: &Pixmap, ox: f32, oy: f32)
                 1.0,
                 t,
             );
-            let mut p = Paint::default();
-            p.shader = shader;
+            let p = Paint {
+                shader,
+                ..Default::default()
+            };
             pm.fill_rect(rect, &p, id, None);
         }
     }
@@ -1526,14 +1549,37 @@ pub fn draw_obj(pm: &mut Pixmap, obj: &Obj, base: &Pixmap) {
     );
 }
 
+pub fn has_cover(objs: &[Obj]) -> bool {
+    objs.iter()
+        .any(|o| matches!(o.kind, ObjKind::Blur { .. }) && o.style.blur == BlurKind::Solid)
+}
+
+/// Render covers onto the sampling source as well. A magnifier or blur must
+/// never reintroduce the original pixels, regardless of the stacking order.
+pub fn covered_source(base: &Pixmap, objs: &[Obj]) -> Pixmap {
+    let mut covered = base.clone();
+    for o in objs {
+        if matches!(o.kind, ObjKind::Blur { .. }) && o.style.blur == BlurKind::Solid {
+            draw_obj_raw(&mut covered, o, base, 0., 0.);
+        }
+    }
+    covered
+}
+
 /// Renders the whole document. `skip` leaves one object out (the one being dragged).
 pub fn render_doc(base_pm: &Pixmap, objs: &[Obj], skip: Option<usize>) -> Pixmap {
     let mut pm = base_pm.clone();
+    let reads_base = objs.iter().any(|o| {
+        matches!(o.kind, ObjKind::Magnify { .. })
+            || (matches!(o.kind, ObjKind::Blur { .. }) && o.style.blur != BlurKind::Solid)
+    });
+    let covered = (reads_base && has_cover(objs)).then(|| covered_source(base_pm, objs));
+    let source = covered.as_ref().unwrap_or(base_pm);
     for (i, o) in objs.iter().enumerate() {
         if Some(i) == skip {
             continue;
         }
-        draw_obj(&mut pm, o, base_pm);
+        draw_obj(&mut pm, o, source);
     }
     pm
 }
@@ -1544,4 +1590,44 @@ pub fn flatten(base: &RgbaImage, objs: &[Obj]) -> RgbaImage {
     }
     let bp = to_pixmap(base);
     from_pixmap(&render_doc(&bp, objs, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fractional_cover_and_magnifier_in_either_order_hide_the_same_pixels() {
+        let base = RgbaImage::from_pixel(48, 24, image::Rgba([255, 0, 0, 255]));
+        let cover = Obj {
+            kind: ObjKind::Blur {
+                r: [2.8, 2.8, 18.1, 18.1],
+            },
+            style: Style {
+                blur: BlurKind::Solid,
+                shadow: false,
+                bg: [0; 4],
+                opacity: 1,
+                ..Default::default()
+            },
+        };
+        let lens = Obj {
+            kind: ObjKind::Magnify {
+                r: [24., 2., 40., 18.],
+                src: [10., 10.],
+            },
+            style: Style {
+                shadow: false,
+                stroke: 0.,
+                ..Default::default()
+            },
+        };
+        for objs in [[lens.clone(), cover.clone()], [cover, lens]] {
+            let flat = flatten(&base, &objs);
+            for (x, y) in [(2, 2), (18, 18), (32, 10)] {
+                assert_eq!(flat.get_pixel(x, y).0, [0, 0, 0, 255]);
+            }
+            assert_eq!(flat.get_pixel(19, 19), base.get_pixel(19, 19));
+        }
+    }
 }

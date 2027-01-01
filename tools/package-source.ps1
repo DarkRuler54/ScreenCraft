@@ -17,7 +17,7 @@ $setup = Join-Path $dist "ScreenCraft-Setup-$version.exe"
 # Keep a strict allowlist. Do not copy the whole workspace, user settings or test output.
 $files = @(
     '.cargo/config.toml', '.gitattributes', '.gitignore',
-    'README.md', 'CHANGELOG.md', 'DATENSCHUTZ.md', 'LICENSE', 'THIRD_PARTY_NOTICES.txt',
+    'README.md', 'README.en.md', 'CHANGELOG.md', 'DATENSCHUTZ.md', 'LICENSE', 'THIRD_PARTY_NOTICES.txt',
     'Cargo.toml', 'Cargo.lock', 'build.rs', 'build_res.rs',
     'Setup-erstellen.bat', 'build-setup.ps1',
     'setup/Cargo.toml', 'setup/Cargo.lock', 'setup/build.rs', 'setup/release-flags.ps1',

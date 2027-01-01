@@ -149,6 +149,10 @@ impl Tool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+#[expect(
+    clippy::enum_variant_names,
+    reason = "Dash, DashDot and DashDotDot are stored verbatim in existing .scraft projects and user styles"
+)]
 pub enum Dash {
     Solid,
     Dash,
@@ -455,7 +459,8 @@ pub struct SImg(pub Arc<RgbaImage>);
 
 impl Serialize for SImg {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&png_b64(&self.0))
+        let png = png_b64(&self.0).map_err(serde::ser::Error::custom)?;
+        s.serialize_str(&png)
     }
 }
 impl<'de> Deserialize<'de> for SImg {
@@ -466,10 +471,10 @@ impl<'de> Deserialize<'de> for SImg {
     }
 }
 
-pub fn png_b64(img: &RgbaImage) -> String {
+fn png_b64(img: &RgbaImage) -> image::ImageResult<String> {
     let mut buf = Vec::new();
-    let _ = img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png);
-    base64::engine::general_purpose::STANDARD.encode(buf)
+    img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(buf))
 }
 pub fn png_from_b64(s: &str) -> Result<RgbaImage, String> {
     let bytes = base64::engine::general_purpose::STANDARD
@@ -849,6 +854,8 @@ pub fn step_label(seq: SeqType, n: usize) -> String {
 pub struct Snap {
     pub base: Arc<RgbaImage>,
     pub objs: Vec<Obj>,
+    gif_frames: Vec<(Arc<RgbaImage>, u16)>,
+    rev: u64,
 }
 
 #[derive(Clone, PartialEq)]
@@ -867,6 +874,8 @@ pub struct Doc {
     pub undo: Vec<Snap>,
     pub redo: Vec<Snap>,
     pub rev: u64,
+    // Revisions identify content, even after undo and a new branch of edits.
+    next_rev: u64,
     pub base_rev: u64,
     pub saved_rev: u64,
     pub last_change: Instant,
@@ -888,6 +897,7 @@ impl Doc {
             undo: Vec::new(),
             redo: Vec::new(),
             rev: 1,
+            next_rev: 2,
             base_rev: 1,
             saved_rev: 0,
             last_change: Instant::now(),
@@ -902,37 +912,50 @@ impl Doc {
     pub fn h(&self) -> u32 {
         self.base.height()
     }
-    /// Store the current state for undo; call before every change.
-    pub fn checkpoint(&mut self) {
-        self.undo.push(Snap {
+    fn snapshot(&self) -> Snap {
+        Snap {
             base: self.base.clone(),
             objs: self.objs.clone(),
-        });
+            gif_frames: self.gif_frames.clone(),
+            rev: self.rev,
+        }
+    }
+    fn restore(&mut self, s: Snap) {
+        if !Arc::ptr_eq(&s.base, &self.base) {
+            self.base_rev += 1;
+        }
+        self.base = s.base;
+        self.objs = s.objs;
+        self.gif_frames = s.gif_frames;
+        self.rev = s.rev;
+        self.last_change = Instant::now();
+    }
+    /// Store the current state for undo; call before every change.
+    pub fn checkpoint(&mut self) {
+        self.undo.push(self.snapshot());
         if self.undo.len() > MAX_UNDO {
             self.undo.remove(0);
         }
         self.redo.clear();
     }
     pub fn touch(&mut self) {
-        self.rev += 1;
+        self.rev = self.next_rev;
+        self.next_rev += 1;
         self.last_change = Instant::now();
     }
     pub fn touch_base(&mut self) {
         self.base_rev += 1;
         self.touch();
     }
+    pub fn discard_change(&mut self) {
+        if let Some(s) = self.undo.pop() {
+            self.restore(s);
+        }
+    }
     pub fn undo(&mut self) -> bool {
         if let Some(s) = self.undo.pop() {
-            self.redo.push(Snap {
-                base: self.base.clone(),
-                objs: self.objs.clone(),
-            });
-            if !Arc::ptr_eq(&s.base, &self.base) {
-                self.base_rev += 1;
-            }
-            self.base = s.base;
-            self.objs = s.objs;
-            self.touch();
+            self.redo.push(self.snapshot());
+            self.restore(s);
             true
         } else {
             false
@@ -940,16 +963,8 @@ impl Doc {
     }
     pub fn redo(&mut self) -> bool {
         if let Some(s) = self.redo.pop() {
-            self.undo.push(Snap {
-                base: self.base.clone(),
-                objs: self.objs.clone(),
-            });
-            if !Arc::ptr_eq(&s.base, &self.base) {
-                self.base_rev += 1;
-            }
-            self.base = s.base;
-            self.objs = s.objs;
-            self.touch();
+            self.undo.push(self.snapshot());
+            self.restore(s);
             true
         } else {
             false
@@ -959,12 +974,22 @@ impl Doc {
         self.rev != self.saved_rev
     }
     pub fn next_step_label(&self, seq: SeqType) -> String {
-        let n = self
+        let used: std::collections::HashSet<_> = self
             .objs
             .iter()
-            .filter(|o| matches!(o.kind, ObjKind::Step { .. }) && o.style.seq == seq)
-            .count();
-        step_label(seq, n + 1)
+            .filter_map(|o| match &o.kind {
+                ObjKind::Step { label, .. } if o.style.seq == seq => Some(label.as_str()),
+                _ => None,
+            })
+            .collect();
+        let mut n = used.len() + 1;
+        loop {
+            let label = step_label(seq, n);
+            if !used.contains(label.as_str()) {
+                return label;
+            }
+            n += 1;
+        }
     }
 }
 
@@ -977,4 +1002,67 @@ pub struct Project {
     pub height: u32,
     pub base: SImg,
     pub objs: Vec<Obj>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn document() -> Doc {
+        Doc::new(1, String::new(), PathBuf::new(), RgbaImage::new(12, 8))
+    }
+
+    #[test]
+    fn save_point_follows_undo_redo_and_never_matches_a_new_branch() {
+        let mut d = document();
+        d.saved_rev = d.rev;
+        d.checkpoint();
+        d.base = Arc::new(RgbaImage::new(6, 4));
+        d.touch_base();
+        assert!(d.dirty());
+        assert!(d.undo() && !d.dirty());
+        assert_eq!(d.base.dimensions(), (12, 8));
+        assert!(d.redo() && d.dirty());
+        d.saved_rev = d.rev;
+        assert!(d.undo() && d.dirty());
+        assert!(d.redo() && !d.dirty());
+        assert!(d.undo());
+        d.checkpoint();
+        d.touch();
+        assert!(d.dirty());
+        assert!(!d.redo());
+        for _ in 0..MAX_UNDO + 5 {
+            d.checkpoint();
+            d.touch();
+        }
+        assert_eq!(d.undo.len(), MAX_UNDO);
+    }
+
+    #[test]
+    fn removed_step_does_not_duplicate_a_later_label() {
+        let mut d = document();
+        for seq in [SeqType::Number, SeqType::Upper, SeqType::Lower] {
+            for n in 1..=28 {
+                if n != 2 {
+                    d.objs.push(Obj {
+                        kind: ObjKind::Step {
+                            c: [1., 1.],
+                            label: step_label(seq, n),
+                        },
+                        style: Style {
+                            seq,
+                            ..Default::default()
+                        },
+                    });
+                }
+            }
+            assert_eq!(d.next_step_label(seq), step_label(seq, 29));
+        }
+    }
+
+    #[test]
+    fn unencodable_image_fails_project_serialization() {
+        let invalid = SImg(Arc::new(RgbaImage::new(0, 0)));
+        assert!(serde_json::to_string(&invalid).is_err());
+    }
 }

@@ -95,6 +95,10 @@ pub fn default_dir() -> PathBuf {
 }
 
 pub fn installed_dir() -> Option<PathBuf> {
+    installed_value("InstallLocation").map(PathBuf::from)
+}
+
+fn installed_value(name: &str) -> Option<String> {
     unsafe {
         let mut key = HKEY::default();
         if RegOpenKeyExW(
@@ -113,7 +117,7 @@ pub fn installed_dir() -> Option<PathBuf> {
         let mut typ = REG_VALUE_TYPE::default();
         let r = RegQueryValueExW(
             key,
-            &HSTRING::from("InstallLocation"),
+            &HSTRING::from(name),
             None,
             Some(&mut typ),
             Some(buf.as_mut_ptr() as *mut u8),
@@ -130,7 +134,7 @@ pub fn installed_dir() -> Option<PathBuf> {
         if s.is_empty() {
             None
         } else {
-            Some(PathBuf::from(s))
+            Some(s)
         }
     }
 }
@@ -177,7 +181,6 @@ fn write_uninstall_entry(dir: &Path, size_kb: u32) -> Result<(), String> {
         let exe = dir.join(EXE);
         let un = dir.join(UNINSTALLER);
         let result = (|| -> windows::core::Result<()> {
-            set_str(key, "InstallLocation", &dir.display().to_string())?;
             set_str(key, "UninstallString", &format!("\"{}\"", un.display()))?;
             set_str(
                 key,
@@ -195,7 +198,8 @@ fn write_uninstall_entry(dir: &Path, size_kb: u32) -> Result<(), String> {
             )?;
             set_dword(key, "NoModify", 1)?;
             set_dword(key, "NoRepair", 1)?;
-            set_dword(key, "EstimatedSize", size_kb)
+            set_dword(key, "EstimatedSize", size_kb)?;
+            set_str(key, "InstallLocation", &dir.display().to_string())
         })();
         let _ = RegCloseKey(key);
         result.map_err(|e| format!("Fehler beim Eintrag unter „Apps“. {}", e.message()))?;
@@ -252,7 +256,13 @@ fn shortcut_points_to(link: &Path, target: &Path) -> bool {
     }
 }
 
-fn sync_shortcut(link: &Path, dir: &Path, want: bool) -> Result<(), String> {
+enum ShortcutAction {
+    Create,
+    Remove,
+    Keep,
+}
+
+fn shortcut_action(link: &Path, dir: &Path, want: bool) -> Result<ShortcutAction, String> {
     let exe = dir.join(EXE);
     let existing = match link.symlink_metadata() {
         Ok(meta) => Some(meta),
@@ -267,19 +277,28 @@ fn sync_shortcut(link: &Path, dir: &Path, want: bool) -> Result<(), String> {
                 "Die Verknüpfung {} ist bereits anderweitig belegt.",
                 link.display()
             )),
-            (true, false) => remove_if_present(link),
-            _ => Ok(()),
+            (true, false) => Ok(ShortcutAction::Remove),
+            _ => Ok(ShortcutAction::Keep),
         };
     }
-    if want {
-        make_shortcut(
+    Ok(if want {
+        ShortcutAction::Create
+    } else {
+        ShortcutAction::Keep
+    })
+}
+
+fn sync_shortcut(link: &Path, dir: &Path, want: bool) -> Result<(), String> {
+    match shortcut_action(link, dir, want)? {
+        ShortcutAction::Keep => Ok(()),
+        ShortcutAction::Remove => remove_if_present(link),
+        ShortcutAction::Create => make_shortcut(
             link,
-            &exe,
+            &dir.join(EXE),
             dir,
             "ScreenCraft – Bildschirmaufnahme und Bildbearbeitung",
-        )?;
+        ),
     }
-    Ok(())
 }
 
 pub struct Options {
@@ -388,11 +407,145 @@ fn move_new(src: &Path, dst: &Path) -> Result<(), String> {
     }
 }
 
+// On update, preserve local edits even to files whose names belong to the
+// package. The README and privacy notice also carry the old version number.
+fn edited_doc(path: &Path, original: &[u8], version: Option<&str>) -> bool {
+    let matches = |expected: &[u8]| {
+        path.metadata()
+            .is_ok_and(|m| m.len() == expected.len() as u64)
+            && std::fs::read(path).is_ok_and(|bytes| bytes == expected)
+    };
+    if matches(original) {
+        return false;
+    }
+    if let (Some(old), Ok(text)) = (version, std::str::from_utf8(original)) {
+        if text.lines().next().is_some_and(|s| s.contains(VERSION)) {
+            return !matches(text.replacen(VERSION, old, 1).as_bytes());
+        }
+    }
+    true
+}
+
+struct WrittenFile {
+    path: PathBuf,
+    backup: Option<PathBuf>,
+    keep_backup: bool,
+}
+
+fn backup_file(path: &Path, dest: &Path) -> std::io::Result<()> {
+    // A hard link is enough because put_file replaces whole files. On
+    // volumes without hard links, copy without overwriting existing files.
+    if std::fs::hard_link(path, dest).is_ok() {
+        return Ok(());
+    }
+    let mut source = std::fs::File::open(path)?;
+    let mut out = std::fs::File::create_new(dest)?;
+    let result = std::io::copy(&mut source, &mut out).and_then(|_| out.sync_all());
+    drop(out);
+    if result.is_err() {
+        let _ = remove_if_present(dest);
+    }
+    result
+}
+
+// Keep the previous files until the entire package has been written and
+// registered. A file in use or a full disk must not leave a mixed version.
+fn copy_package(
+    dir: &Path,
+    p: &Payload,
+    update: bool,
+    old_version: Option<&str>,
+    register: impl FnOnce(u32) -> Result<(), String>,
+) -> Result<Option<PathBuf>, String> {
+    let pid = std::process::id();
+    let mut backup_dir = dir.join(format!("ScreenCraft-{pid}.bak"));
+    if update {
+        // A previous update may have kept a backup under the same process ID.
+        for n in 1.. {
+            match std::fs::create_dir(&backup_dir) {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n <= 100 => {
+                    backup_dir = dir.join(format!("ScreenCraft-{pid}-{n}.bak"));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "Sicherung {} fehlgeschlagen. {e}",
+                        backup_dir.display()
+                    ))
+                }
+            }
+        }
+    }
+    let files = [(EXE, p.app()), (UNINSTALLER, p.setup())];
+    let mut written = Vec::new();
+    let result = (|| {
+        let mut size = 0;
+        for &(name, data) in files.iter().chain(DOCS.iter()) {
+            size += data.len();
+            let path = dir.join(name);
+            let mut backup = None;
+            let mut keep_backup = false;
+            if update {
+                match path.symlink_metadata() {
+                    Ok(m)
+                        if m.is_file()
+                            && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 =>
+                    {
+                        let dest = backup_dir.join(name);
+                        backup_file(&path, &dest).map_err(|e| {
+                            format!("Sicherung von {} fehlgeschlagen. {e}", path.display())
+                        })?;
+                        keep_backup = name != EXE
+                            && name != UNINSTALLER
+                            && edited_doc(&dest, data, old_version);
+                        backup = Some(dest);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                    _ => return Err(format!("{} ist keine reguläre Datei.", path.display())),
+                }
+            }
+            if let Err(e) = put_file(&path, data, backup.is_some()) {
+                if let Some(b) = backup {
+                    let _ = remove_if_present(&b);
+                }
+                return Err(e);
+            }
+            written.push(WrittenFile {
+                path,
+                backup,
+                keep_backup,
+            });
+        }
+        register((size / 1024) as u32)
+    })();
+
+    let mut restore_failed = false;
+    for file in written.into_iter().rev() {
+        if result.is_err() {
+            restore_failed |= match file.backup {
+                Some(b) => std::fs::rename(b, &file.path).is_err(),
+                None => remove_if_present(&file.path).is_err(),
+            };
+        } else if let Some(b) = file.backup.filter(|_| !file.keep_backup) {
+            let _ = remove_if_present(&b);
+        }
+    }
+    let kept = update && std::fs::remove_dir(&backup_dir).is_err();
+    if let Err(e) = result {
+        return Err(if restore_failed || kept {
+            format!("{e} Bitte prüfen Sie die Dateien in {}.", dir.display())
+        } else {
+            e
+        });
+    }
+    Ok(kept.then_some(backup_dir))
+}
+
 pub fn install(
     p: &Payload,
     o: &Options,
     progress: &mut dyn FnMut(f32, &str),
-) -> Result<(), String> {
+) -> Result<Option<PathBuf>, String> {
     progress(0.05, "Installationsordner wird geprüft …");
     validate_dir(&o.dir)?;
     let installed = installed_dir();
@@ -420,37 +573,26 @@ pub fn install(
             "Dieser Ordner ist nicht leer. Wählen Sie einen eigenen Ordner für ScreenCraft.".into(),
         );
     }
+    // Detect name conflicts before modifying the installation or registry.
+    // Check ownership again immediately before changing each shortcut.
+    let start = start_menu_link();
+    let desktop = desktop_link();
+    shortcut_action(&start, &o.dir, o.start_menu)?;
+    shortcut_action(&desktop, &o.dir, o.desktop)?;
     progress(0.3, "Programm und Hinweise werden kopiert …");
-    let files = [(EXE, p.app()), (UNINSTALLER, p.setup())];
-    let mut written = Vec::new();
-    for (name, data) in files.iter().chain(DOCS.iter()) {
-        let path = o.dir.join(name);
-        if let Err(e) = put_file(&path, data, update) {
-            if !update {
-                for file in written {
-                    let _ = std::fs::remove_file(file);
-                }
-            }
-            return Err(e);
-        }
-        written.push(path);
-    }
-    progress(0.7, "Eintrag unter „Apps“ wird angelegt …");
-    let size_kb = (files
-        .iter()
-        .chain(DOCS.iter())
-        .map(|(_, data)| data.len())
-        .sum::<usize>()
-        / 1024) as u32;
-    write_uninstall_entry(&o.dir, size_kb)?;
+    let old_version = installed_value("DisplayVersion");
+    let backup = copy_package(&o.dir, p, update, old_version.as_deref(), |size| {
+        progress(0.7, "Eintrag unter „Apps“ wird angelegt …");
+        write_uninstall_entry(&o.dir, size)
+    })?;
     progress(0.85, "Verknüpfungen werden erstellt …");
-    sync_shortcut(&start_menu_link(), &o.dir, o.start_menu)?;
-    sync_shortcut(&desktop_link(), &o.dir, o.desktop)?;
+    sync_shortcut(&start, &o.dir, o.start_menu)?;
+    sync_shortcut(&desktop, &o.dir, o.desktop)?;
     unsafe {
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
     }
     progress(1.0, "Fertig");
-    Ok(())
+    Ok(backup)
 }
 
 fn remove_if_present(path: &Path) -> Result<(), String> {
@@ -598,6 +740,128 @@ mod tests {
         let dir = target.join(format!("{}-test-{}", name, std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         dir
+    }
+
+    fn sample_package() -> Payload {
+        let mut bytes = b"MZinstallerMZapp".to_vec();
+        bytes.extend(5u64.to_le_bytes());
+        bytes.extend(MAGIC);
+        Payload::parse(bytes).unwrap()
+    }
+
+    #[test]
+    fn failed_first_registration_allows_retry() {
+        let dir = scratch("retry");
+        let p = sample_package();
+        let result = copy_package(&dir, &p, false, None, |_| Err("registration".into()));
+        assert_eq!(result.unwrap_err(), "registration");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let result = copy_package(&dir, &p, false, None, |size| {
+            assert!(size > 0);
+            Ok(())
+        });
+        assert_eq!(result.unwrap(), None);
+        assert_eq!(std::fs::read(dir.join(EXE)).unwrap(), p.app());
+        assert_eq!(std::fs::read(dir.join(UNINSTALLER)).unwrap(), p.setup());
+        remove_if_present(&dir.join(EXE)).unwrap();
+        remove_if_present(&dir.join(UNINSTALLER)).unwrap();
+        remove_unchanged_docs(&dir).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn failed_update_restores_files_and_preserves_unrelated_data() {
+        let dir = scratch("rollback");
+        let originals = [
+            (EXE, "previous app"),
+            (UNINSTALLER, "previous uninstaller"),
+            (README, "local edits"),
+            ("Screenshot.png", "user image"),
+        ];
+        for (name, data) in originals {
+            std::fs::write(dir.join(name), data).unwrap();
+        }
+        let result = copy_package(&dir, &sample_package(), true, None, |_| {
+            Err("registration".into())
+        });
+        assert_eq!(result.unwrap_err(), "registration");
+        for (name, data) in originals {
+            let path = dir.join(name);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), data);
+            remove_if_present(&path).unwrap();
+        }
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn locked_second_file_does_not_leave_a_mixed_version() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = scratch("locked");
+        let app = dir.join(EXE);
+        let uninstaller = dir.join(UNINSTALLER);
+        std::fs::write(&app, b"old app").unwrap();
+        std::fs::write(&uninstaller, b"old setup").unwrap();
+        let lock = std::fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&uninstaller)
+            .unwrap();
+        let result = copy_package(&dir, &sample_package(), true, None, |_| {
+            panic!("unexpected registration")
+        });
+        assert!(result.is_err());
+        drop(lock);
+        assert_eq!(std::fs::read(&app).unwrap(), b"old app");
+        assert_eq!(std::fs::read(&uninstaller).unwrap(), b"old setup");
+        remove_if_present(&app).unwrap();
+        remove_if_present(&uninstaller).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn update_keeps_only_modified_documents_in_backup() {
+        let dir = scratch("edited");
+        let previous = "1.0.0";
+        std::fs::write(dir.join(README), README_TEXT.replacen(VERSION, previous, 1)).unwrap();
+        let license = DOCS[1].0;
+        std::fs::write(dir.join(license), b"local notes").unwrap();
+        let backup = copy_package(&dir, &sample_package(), true, Some(previous), |_| Ok(()))
+            .unwrap()
+            .unwrap();
+        let next = copy_package(&dir, &sample_package(), true, Some(VERSION), |_| Ok(())).unwrap();
+        assert!(next.is_none());
+        assert_eq!(std::fs::read(dir.join(license)).unwrap(), DOCS[1].1);
+        assert_eq!(
+            std::fs::read(dir.join(README)).unwrap(),
+            README_TEXT.as_bytes()
+        );
+        remove_unchanged_docs(&dir).unwrap();
+        assert_eq!(std::fs::read(backup.join(license)).unwrap(), b"local notes");
+        remove_if_present(&backup.join(license)).unwrap();
+        std::fs::remove_dir(&backup).unwrap();
+        remove_if_present(&dir.join(EXE)).unwrap();
+        remove_if_present(&dir.join(UNINSTALLER)).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn shortcut_preflight_is_read_only() {
+        let dir = scratch("preflight");
+        let link = dir.join("ScreenCraft.lnk");
+        assert!(matches!(
+            shortcut_action(&link, &dir, true),
+            Ok(ShortcutAction::Create)
+        ));
+        assert!(!link.exists());
+        std::fs::write(&link, b"foreign").unwrap();
+        assert!(shortcut_action(&link, &dir, true).is_err());
+        assert!(matches!(
+            shortcut_action(&link, &dir, false),
+            Ok(ShortcutAction::Keep)
+        ));
+        assert_eq!(std::fs::read(&link).unwrap(), b"foreign");
+        remove_if_present(&link).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]

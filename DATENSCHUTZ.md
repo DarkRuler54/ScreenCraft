@@ -1,4 +1,4 @@
-# Datenschutz in ScreenCraft 1.1.1
+# Datenschutz in ScreenCraft 1.1.2
 
 ScreenCraft verarbeitet Bildschirmaufnahmen und Bilder auf dem eigenen Windows-PC. Die Anwendung hat keinen Anmeldedienst, keine Werbung, keine Telemetrie, keinen Cloud-Upload und keine automatische Update-Abfrage. Die Texterkennung nutzt die lokal installierte Windows-Sprachunterstützung.
 

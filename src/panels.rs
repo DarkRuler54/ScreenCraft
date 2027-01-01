@@ -551,6 +551,9 @@ impl App {
             }
             Tool::Selection | Tool::MagicWand => {
                 let has = self.pixsel.is_some();
+                if self.selection_overlaps_objects() {
+                    ui.small("Beim Verschieben, Löschen oder Ausschneiden dieser Auswahl werden die Objekte ins Bild übernommen. Strg+Z macht das rückgängig.");
+                }
                 ui.add_enabled_ui(has, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("Zuschneiden auf Auswahl").clicked() {
@@ -609,8 +612,7 @@ impl App {
                 .map(|o| o.is_text())
                 .unwrap_or(false);
             if is_text && self.editing_text.is_none() && ui.button("Text bearbeiten").clicked() {
-                self.editing_text = Some(i);
-                self.text_focus = false;
+                self.edit_existing_text(i);
             }
         }
     }
@@ -622,9 +624,16 @@ impl App {
             let recent = self.last_prop_edit.elapsed() < Duration::from_millis(700);
             if let Some(d) = self.doc_mut() {
                 if let Some(o) = d.objs.get(i) {
-                    if o.tool() == key {
-                        if !recent {
+                    if o.tool() == key && o.style != st {
+                        let relabel = key == Tool::Step && o.style.seq != st.seq;
+                        if !recent || !d.dirty() || !d.redo.is_empty() {
                             d.checkpoint();
+                        }
+                        if relabel {
+                            let next = d.next_step_label(st.seq);
+                            if let ObjKind::Step { label, .. } = &mut d.objs[i].kind {
+                                *label = next;
+                            }
                         }
                         d.objs[i].style = st;
                         d.touch();
@@ -1078,13 +1087,12 @@ impl App {
                 Effect::ColorReplace => self.apply_image_op(|i| {
                     effects::color_replace(i, fx.rep_from, fx.rep_to, fx.rep_tol, fx.rep_swap)
                 }),
-                Effect::Resize => self.apply_image_op(|i| {
-                    effects::resize(
-                        i,
-                        ((i.width() as f32 * fx.scale_pct / 100.0) as u32).max(1),
-                        ((i.height() as f32 * fx.scale_pct / 100.0) as u32).max(1),
-                    )
-                }),
+                Effect::Resize => {
+                    if let Some(d) = self.doc() {
+                        let (w, h) = effects::scaled_size(d.w(), d.h(), fx.scale_pct);
+                        self.resize_image(w, h);
+                    }
+                }
                 Effect::Rotate => self.apply_image_op(|i| effects::rotate_any(i, fx.angle)),
                 Effect::Watermark => self.apply_image_op(|i| {
                     effects::watermark(i, &fx.watermark, fx.watermark_op, fx.watermark_tile)
@@ -1241,11 +1249,10 @@ impl App {
                                 if ui.button("Im Explorer zeigen").clicked() {
                                     let d = &self.docs[i];
                                     let pth = d.external_path.clone().unwrap_or_else(|| {
-                                        d.lib_path.with_extension(if is_gif {
-                                            "gif"
-                                        } else {
-                                            "png"
-                                        })
+                                        util::library_path(
+                                            &d.lib_path,
+                                            if is_gif { "gif" } else { "png" },
+                                        )
                                     });
                                     util::open_in_explorer(&pth);
                                     ui.close_menu();
@@ -1295,6 +1302,9 @@ impl App {
         let p = pal(self.dark);
         if self.lib_dirty {
             self.lib_dirty = false;
+            self.lib_generation += 1;
+            self.lib_thumbs.clear();
+            self.lib_requested.clear();
             self.lib_entries = util::list_library(&self.settings.library());
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg1).inner_margin(egui::Margin::same(14))).show(ctx, |ui| {
@@ -1351,7 +1361,7 @@ impl App {
                     for e in &entries {
                         let (r, resp) = ui.allocate_exact_size(vec2(180.0, 156.0), Sense::click());
                         if ui.is_rect_visible(r) {
-                            self.request_lib_thumb(e);
+                            self.request_lib_thumb(e, ctx);
                         }
                         ui.painter().rect_filled(r, 6.0, if resp.hovered() { p.bg3 } else { p.bg2 });
                         let ir = Rect::from_min_size(r.min + vec2(8.0, 8.0), vec2(164.0, 106.0));
@@ -1436,10 +1446,13 @@ impl App {
         }
     }
 
-    fn request_lib_thumb(&mut self, e: &util::LibEntry) {
-        if self.lib_thumbs.contains_key(&e.base) || self.lib_requested.contains(&e.base) {
+    fn request_lib_thumb(&mut self, e: &util::LibEntry, ctx: &Context) {
+        if self.lib_in_flight >= 4 || self.lib_requested.contains(&e.base) {
             return;
         }
+        self.lib_in_flight += 1;
+        let generation = self.lib_generation;
+        let wake = ctx.clone();
         self.lib_requested.insert(e.base.clone());
         let tx = self.tx.clone();
         let base = e.base.clone();
@@ -1454,9 +1467,12 @@ impl App {
             } else {
                 image::open(&base).ok().map(|i| i.to_rgba8())
             };
-            if let Some(img) = img {
-                let _ = tx.send(Msg::LibThumb(base, util::thumb(&img, 240)));
-            }
+            let _ = tx.send(Msg::LibThumb(
+                generation,
+                base,
+                img.map(|img| util::thumb(&img, 240)),
+            ));
+            wake.request_repaint();
         });
     }
 
@@ -1479,14 +1495,22 @@ impl App {
             cut_to: n - 1,
         });
         gp.frame = gp.frame.min(n - 1);
-        if gp.playing && Instant::now() >= gp.next {
-            gp.frame = (gp.frame + 1) % n;
+        if gp.playing && (gp.tex.is_none() || Instant::now() >= gp.next) {
+            if gp.tex.is_some() {
+                gp.frame = (gp.frame + 1) % n;
+            }
             let delay = self.docs[ci].gif_frames[gp.frame].1.max(2) as u64 * 10;
             gp.next = Instant::now() + Duration::from_millis(delay);
         }
         let f = gp.frame;
         if gp.tex.as_ref().map(|(k, _)| *k != f).unwrap_or(true) {
-            let img = util::to_color_image(&self.docs[ci].gif_frames[f].0);
+            let frame = &self.docs[ci].gif_frames[f].0;
+            let limit = ctx.input(|i| i.max_texture_side as u32).min(8192);
+            let img = if frame.width().max(frame.height()) > limit {
+                util::to_color_image(&util::thumb(frame, limit))
+            } else {
+                util::to_color_image(frame)
+            };
             match &mut gp.tex {
                 Some((k, t)) => {
                     t.set(img, egui::TextureOptions::LINEAR);
@@ -1537,12 +1561,12 @@ impl App {
                     {
                         gp.playing = !gp.playing;
                     }
-                    let mut fr = gp.frame;
+                    let mut fr = gp.frame + 1;
                     if ui
-                        .add(egui::Slider::new(&mut fr, 0..=n - 1).text(format!("Bild von {}", n)))
+                        .add(egui::Slider::new(&mut fr, 1..=n).text(format!("Bild von {}", n)))
                         .changed()
                     {
-                        gp.frame = fr;
+                        gp.frame = fr - 1;
                         gp.playing = false;
                     }
                     let total: u32 = self.docs[ci].gif_frames.iter().map(|x| x.1 as u32).sum();
@@ -1550,9 +1574,11 @@ impl App {
                 });
                 ui.horizontal(|ui| {
                     ui.label("Ausschneiden von");
-                    ui.add(egui::DragValue::new(&mut gp.cut_from).range(0..=n - 1));
+                    let (mut from, mut to) = (gp.cut_from + 1, gp.cut_to + 1);
+                    ui.add(egui::DragValue::new(&mut from).range(1..=n));
                     ui.label("bis");
-                    ui.add(egui::DragValue::new(&mut gp.cut_to).range(0..=n - 1));
+                    ui.add(egui::DragValue::new(&mut to).range(1..=n));
+                    (gp.cut_from, gp.cut_to) = (from - 1, to - 1);
                     if ui.button("✂ Bilder entfernen").clicked() {
                         cut = true;
                     }
@@ -1566,19 +1592,8 @@ impl App {
                 });
             });
         if cut {
-            let gp = self.gif.get_mut(&id).unwrap();
-            let (a, b) = (gp.cut_from.min(gp.cut_to), gp.cut_from.max(gp.cut_to));
-            let d = &mut self.docs[ci];
-            if b - a + 1 < d.gif_frames.len() {
-                d.gif_frames.drain(a..=b);
-                gp.frame = 0;
-                gp.tex = None;
-                gp.cut_from = 0;
-                gp.cut_to = d.gif_frames.len() - 1;
-                d.base = d.gif_frames[0].0.clone();
-                d.touch();
-                self.set_status("Bilder entfernt. GIF zum Behalten speichern.");
-            }
+            self.remove_gif_frames(ci);
+            return;
         }
         if extract {
             let img = (*self.docs[ci].gif_frames[f].0).clone();
@@ -1590,6 +1605,28 @@ impl App {
         if save {
             self.save_as();
         }
+    }
+
+    fn remove_gif_frames(&mut self, ci: usize) {
+        let d = &mut self.docs[ci];
+        let Some(gp) = self.gif.get_mut(&d.id) else {
+            return;
+        };
+        let (a, b) = (gp.cut_from.min(gp.cut_to), gp.cut_from.max(gp.cut_to));
+        if b >= d.gif_frames.len() || b - a + 1 >= d.gif_frames.len() {
+            self.set_status("Mindestens ein GIF-Bild muss erhalten bleiben.");
+            return;
+        }
+        d.checkpoint();
+        d.gif_frames.drain(a..=b);
+        d.base = d.gif_frames[0].0.clone();
+        d.touch_base();
+        gp.playing = false;
+        gp.frame = 0;
+        gp.tex = None;
+        gp.cut_from = 0;
+        gp.cut_to = d.gif_frames.len() - 1;
+        self.set_status("Bilder entfernt. GIF zum Behalten speichern.");
     }
 }
 
@@ -1604,5 +1641,90 @@ fn style_label(tool: Tool, st: &Style) -> String {
             SelShape::Freehand => "Freihand".into(),
         },
         _ => tool.label().into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::Settings;
+    use image::{Rgba, RgbaImage};
+
+    #[test]
+    fn gif_playback_starts_on_first_frame_and_cuts_restore_frames_delays_and_preview() {
+        let mut app = App::create(0, Settings::default(), None, None);
+        let frames = (1..=4)
+            .map(|i| {
+                (
+                    RgbaImage::from_pixel(8, 8, Rgba([i, 0, 0, 255])),
+                    i as u16 * 5,
+                )
+            })
+            .collect();
+        app.open_recording(frames, None);
+        let id = app.docs[0].id;
+        app.docs[0].saved_rev = app.docs[0].rev;
+        let ctx = Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| app.canvas(ctx));
+        assert_eq!(app.gif[&id].frame, 0);
+        app.remove_gif_frames(0);
+        assert!(!app.docs[0].dirty());
+        assert_eq!(app.docs[0].gif_frames.len(), 4);
+        let gp = app.gif.get_mut(&id).unwrap();
+        (gp.cut_from, gp.cut_to) = (1, 0);
+        app.remove_gif_frames(0);
+        assert!(app.docs[0].dirty());
+        assert!(app.gif[&id].tex.is_none() && !app.gif[&id].playing);
+        assert_eq!(app.docs[0].base.get_pixel(0, 0).0[0], 3);
+        assert_eq!(app.docs[0].gif_frames.len(), 2);
+        assert_eq!(app.docs[0].gif_frames[0].1, 15);
+        app.undo();
+        assert_eq!(app.docs[0].gif_frames.len(), 4);
+        assert!(!app.docs[0].dirty());
+        assert_eq!(app.docs[0].base.get_pixel(0, 0).0[0], 1);
+        app.redo();
+        assert_eq!(app.docs[0].gif_frames.len(), 2);
+        assert_eq!(app.docs[0].gif_frames[1].1, 20);
+        assert_eq!(app.flattened().unwrap().get_pixel(0, 0).0[0], 3);
+    }
+
+    #[test]
+    fn changing_a_step_sequence_updates_its_label_and_undo_restores_it() {
+        let mut app = App::create(0, Settings::default(), None, None);
+        app.add_doc(RgbaImage::new(32, 32), None);
+        app.docs[0].objs.push(Obj {
+            kind: ObjKind::Step {
+                c: [12., 12.],
+                label: "1".into(),
+            },
+            style: Style::default(),
+        });
+        app.selected = Some(0);
+        app.apply_style(
+            Tool::Step,
+            Style {
+                seq: SeqType::Upper,
+                ..Default::default()
+            },
+        );
+        assert!(matches!(&app.docs[0].objs[0].kind, ObjKind::Step { label, .. } if label == "A"));
+        app.undo();
+        assert!(matches!(&app.docs[0].objs[0].kind, ObjKind::Step { label, .. } if label == "1"));
+    }
+
+    #[test]
+    fn resize_handles_thin_images_and_rejects_oversized_results_before_flattening() {
+        assert_eq!(effects::proportional_size(1, 8000, 16000), (2, 16000));
+        assert_eq!(effects::proportional_size(8000, 1, 1), (1, 1));
+        assert_eq!(effects::scaled_size(1, 101, 50.), (1, 51));
+        let mut app = App::create(0, Settings::default(), None, None);
+        app.add_doc(RgbaImage::new(8, 8), None);
+        assert!(!app.resize_image(65536, 65536));
+        assert!(app.resize_image(8, 8));
+        assert!(app.docs[0].undo.is_empty());
+        assert!(app.resize_image(16, 16));
+        assert_eq!(app.docs[0].base.dimensions(), (16, 16));
+        app.undo();
+        assert_eq!(app.docs[0].base.dimensions(), (8, 8));
     }
 }

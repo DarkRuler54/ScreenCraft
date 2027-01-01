@@ -23,7 +23,7 @@ Der Vorschaumodus zeigt den leeren Editor, registriert keine globale Taste und b
 
 ## Veröffentlichen
 
-Entpacke das Quellarchiv. Verwende den enthaltenen Ordner **ScreenCraft** als Stamm eines neuen Git-Repositorys. Die Dateien `Cargo.toml`, `README.md`, `.gitignore` und der Ordner `.cargo` gehören direkt in diese Ebene. Überprüfe die vorgemerkten Dateien vor dem ersten Commit. Das Setup, das Quellarchiv und die Prüfsummen gehören als Anhänge zur passenden Version, etwa `v1.1.1`. Bewahre die Lizenz und die Hinweise zu Drittsoftware im Repository auf.
+Entpacke das Quellarchiv. Der enthaltene Ordner **ScreenCraft** entspricht dem Stamm des Repositorys. Die Dateien `Cargo.toml`, `README.md`, `README.en.md`, `.gitignore` und der Ordner `.cargo` gehören direkt in diese Ebene. Überprüfe die Änderungen vor dem Commit. Das Setup, das Quellarchiv und die Prüfsummen gehören als Anhänge zur passenden Version, etwa `v1.1.2`. Bewahre die Lizenz und die Hinweise zu Drittsoftware im Repository auf.
 
 Das Setup ist unsigniert und kann einen Windows-Warnhinweis auslösen. Die SHA-256-Prüfsummen helfen beim Vergleich von Dateien. Eine Signatur des Herausgebers bieten sie nicht. Nach Änderungen an den Release-Dateien sind neue Prüfsummen erforderlich.
 
@@ -32,7 +32,9 @@ Das Setup ist unsigniert und kann einen Windows-Warnhinweis auslösen. Die SHA-2
 Das Setup verlangt Administratorrechte und installiert für alle Benutzer. Die Installation kann auch ohne Dialoge erfolgen. `/S` aktiviert diesen Modus. `/NODESKTOP` und `/NOSTARTMENU` lassen die jeweilige Verknüpfung weg. Mit `/D=` kann ein eigener lokaler, für normale Benutzer schreibgeschützter Installationsordner gewählt werden. Eine Erstinstallation benötigt einen leeren Ordner.
 
 ```powershell
-.\dist\ScreenCraft-Setup-1.1.1.exe /S /NODESKTOP
+.\dist\ScreenCraft-Setup-1.1.2.exe /S /NODESKTOP
 ```
 
 Schließe ScreenCraft vor einem Update oder der Deinstallation. Die Entfernung erfolgt über die Windows-App-Verwaltung oder über `Deinstallieren.exe /S` im Installationsordner. Die abschließende Löschung der Deinstallationsdatei ist für den nächsten Windows-Neustart vorgesehen.
+
+Bei einem Update sichert das Setup abweichende Begleitdateien in einem Unterordner mit dem Namen `ScreenCraft-….bak` im Programmordner. Solche Sicherungen bleiben bei der Deinstallation bestehen. Wenn eine Datei gesperrt ist, schließe die Anwendung, die darauf zugreift, und wiederhole das Update. Bei einem Konflikt mit einer fremden Verknüpfung kannst du die entsprechende Option im Setup abwählen.

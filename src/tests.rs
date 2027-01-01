@@ -9,6 +9,16 @@ fn sample() -> RgbaImage {
 }
 
 #[test]
+fn editor_starts_inside_work_area_with_room_for_title_and_borders() {
+    for (width, height) in [(1536., 880.), (1366., 720.), (1024., 680.), (2560., 1400.)] {
+        let work = egui::Rect::from_min_size(egui::pos2(32., 48.), egui::vec2(width, height));
+        let rect = crate::editor_rect(work);
+        assert!(work.contains(rect.min));
+        assert!(work.contains(rect.max + egui::vec2(16., 40.)));
+    }
+}
+
+#[test]
 fn start_is_empty_even_with_capture_dialog_and_loads_only_requested_files() {
     let dir = util::test_dir("start");
     let file = dir.join("input.png");
@@ -309,4 +319,281 @@ fn quick_styles_and_undo_work_on_real_objects() {
     assert_eq!(util::flatten_doc(&d), sample());
     assert!(d.redo());
     assert_ne!(util::flatten_doc(&d), sample());
+}
+
+fn key(app: &mut App, key: egui::Key, modifiers: egui::Modifiers) {
+    let raw = egui::RawInput {
+        modifiers,
+        events: vec![egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }],
+        ..Default::default()
+    };
+    let ctx = egui::Context::default();
+    let _ = ctx.run(raw, |ctx| app.keyboard(ctx));
+}
+
+#[test]
+fn keyboard_undo_redo_after_crop_refreshes_bounds_and_selection() {
+    let mut a = App::create(0, Settings::default(), None, None);
+    a.add_doc(sample(), None);
+    key(&mut a, egui::Key::C, egui::Modifiers::NONE);
+    a.crop = Some([2., 1., 12., 6.]);
+    key(&mut a, egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(a.doc().unwrap().base.dimensions(), (10, 5));
+    a.drag = crate::app::Drag::CropHandle { h: 2 };
+    key(&mut a, egui::Key::Z, egui::Modifiers::COMMAND);
+    assert_eq!(a.crop, Some([0., 0., 32., 24.]));
+    assert!(matches!(a.drag, crate::app::Drag::None));
+    key(&mut a, egui::Key::Y, egui::Modifiers::COMMAND);
+    assert_eq!(a.crop, Some([0., 0., 10., 5.]));
+}
+
+#[test]
+fn escape_drops_incomplete_polygon_and_reverts_unfinished_drag() {
+    let mut a = App::create(0, Settings::default(), None, None);
+    a.add_doc(sample(), None);
+    a.set_tool(Tool::Shape);
+    a.poly = vec![[1., 1.], [5., 5.], [3., 10.]];
+    key(&mut a, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(a.poly.is_empty() && a.doc().unwrap().objs.is_empty());
+    let d = a.doc_mut().unwrap();
+    d.saved_rev = d.rev;
+    d.checkpoint();
+    d.objs.push(Obj {
+        kind: ObjKind::Arrow {
+            a: [1., 1.],
+            b: [6., 8.],
+        },
+        style: Style::default(),
+    });
+    d.touch();
+    a.drag = crate::app::Drag::Create {
+        idx: 0,
+        start: [1., 1.],
+    };
+    key(&mut a, egui::Key::Escape, egui::Modifiers::NONE);
+    let d = a.doc().unwrap();
+    assert!(d.objs.is_empty() && d.undo.is_empty() && !d.dirty());
+}
+
+#[test]
+fn closing_background_document_preserves_active_image_and_selection() {
+    let mut a = App::create(0, Settings::default(), None, None);
+    for _ in 0..4 {
+        a.add_doc(sample(), None);
+        let d = a.doc_mut().unwrap();
+        d.saved_rev = d.rev;
+    }
+    a.switch_doc(2);
+    a.select_all_pixels();
+    let id = a.doc().unwrap().id;
+    a.close_doc(0);
+    a.close_doc(2);
+    assert_eq!(a.cur, Some(1));
+    assert_eq!(a.doc().unwrap().id, id);
+    assert!(a.pixsel.is_some());
+    a.paste_image(RgbaImage::from_pixel(5, 5, Rgba([0, 255, 0, 255])));
+    assert!(a.pixsel.is_none() && a.selected == Some(0));
+    assert_eq!(a.flattened().unwrap().get_pixel(16, 12).0, [0, 255, 0, 255]);
+    a.undo();
+    assert_eq!(a.flattened().unwrap(), sample());
+}
+
+#[test]
+fn library_shortcuts_do_not_modify_the_hidden_document() {
+    let mut a = App::create(0, Settings::default(), None, None);
+    a.add_doc(sample(), None);
+    a.paste_image(RgbaImage::new(4, 4));
+    let rev = a.doc().unwrap().rev;
+    a.page = crate::app::Page::Library;
+    key(&mut a, egui::Key::ArrowRight, egui::Modifiers::NONE);
+    key(&mut a, egui::Key::Delete, egui::Modifiers::NONE);
+    key(&mut a, egui::Key::Z, egui::Modifiers::COMMAND);
+    assert_eq!(a.doc().unwrap().rev, rev);
+    assert_eq!(a.doc().unwrap().objs.len(), 1);
+}
+
+#[test]
+fn autosave_does_not_override_a_later_manual_save_of_an_earlier_revision() {
+    let dir = util::test_dir("pending");
+    let mut a = App::create(
+        0,
+        Settings {
+            auto_library: true,
+            library_dir: Some(dir.clone()),
+            ..Default::default()
+        },
+        None,
+        None,
+    );
+    a.add_doc(sample(), None);
+    a.apply_image_op(image::imageops::rotate90);
+    let project = util::library_path(&a.docs[0].lib_path, "scraft");
+    a.save_doc_bg(0);
+    a.undo();
+    a.write_to(project.clone());
+    a.finish_library_saves();
+    assert!(a.saving.is_empty() && !a.doc().unwrap().dirty());
+    assert_eq!(util::load_project(&project).unwrap().0, sample());
+    assert_eq!(
+        image::open(project.with_extension("png"))
+            .unwrap()
+            .to_rgba8(),
+        sample()
+    );
+    a.redo();
+    assert!(a.doc().unwrap().dirty());
+    a.undo();
+    a.close_doc(0);
+    assert!(a.docs.is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn failed_background_save_leaves_document_open_and_can_be_retried() {
+    let dir = util::test_dir("retry");
+    let bad = dir.join("block");
+    std::fs::write(&bad, b"unchanged").unwrap();
+    let mut a = App::create(
+        0,
+        Settings {
+            auto_library: true,
+            library_dir: Some(bad.clone()),
+            ..Default::default()
+        },
+        None,
+        None,
+    );
+    a.add_doc(sample(), None);
+    a.save_doc_bg(0);
+    a.wait_for_save(0);
+    assert!(!a.settings.auto_library && a.doc().unwrap().dirty() && a.saving.is_empty());
+    assert_eq!(std::fs::read(bad).unwrap(), b"unchanged");
+    a.settings.library_dir = Some(dir.join("neuer Ordner"));
+    a.save_all_to_library();
+    assert!(!a.doc().unwrap().dirty());
+    let project = util::library_path(&a.docs[0].lib_path, "scraft");
+    assert_eq!(util::load_project(&project).unwrap().0, sample());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn locked_png_preserves_previous_project_and_allows_retry() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = util::test_dir("pair-recovery");
+    let base = dir.join("Bericht.v2");
+    let project = util::library_path(&base, "scraft");
+    let png = util::library_path(&base, "png");
+    let rotated = image::imageops::rotate90(&sample());
+    util::save_library_image(&base, &sample(), &[]).unwrap();
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&png)
+        .unwrap();
+    assert!(util::save_library_image(&base, &rotated, &[]).is_err());
+    assert_eq!(util::load_project(&project).unwrap().0, sample());
+    std::fs::remove_file(&project).unwrap();
+    assert!(util::save_library_image(&base, &rotated, &[]).is_err());
+    assert!(!project.exists());
+    drop(file);
+    assert_eq!(image::open(&png).unwrap().to_rgba8(), sample());
+    util::save_library_image(&base, &rotated, &[]).unwrap();
+    assert_eq!(util::load_project(&project).unwrap().0, rotated);
+    assert_eq!(image::open(&png).unwrap().to_rgba8(), rotated);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn save_as_does_not_replace_another_open_document() {
+    let dir = util::test_dir("save-as-conflict");
+    let path = dir.join("Test.png");
+    sample().save(&path).unwrap();
+    let mut a = App::create(0, Settings::default(), None, None);
+    a.open_path(path.clone());
+    a.add_doc(image::imageops::rotate90(&sample()), None);
+    a.write_to(path.clone());
+    assert!(a.doc().unwrap().dirty());
+    assert!(a.status.contains("anderen Dokument"));
+    assert_eq!(image::open(&path).unwrap().to_rgba8(), sample());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn checking_a_flat_png_opens_the_saved_file_independently_of_the_project() {
+    let dir = util::test_dir("paired");
+    let stem = dir.join("Änderung.01");
+    let project = util::library_path(&stem, "scraft");
+    let flat = util::library_path(&stem, "png");
+    util::save_library_image(&stem, &sample(), &[]).unwrap();
+    let mut a = App::create(
+        0,
+        Settings {
+            library_dir: Some(dir.clone()),
+            ..Default::default()
+        },
+        None,
+        None,
+    );
+    a.open_path(project.clone());
+    a.apply_image_op(image::imageops::rotate90);
+    a.open_path(flat.clone());
+    assert_eq!(a.docs.len(), 2);
+    assert_eq!(a.flattened().unwrap(), sample());
+    a.open_path(project.clone());
+    assert_eq!(a.flattened().unwrap().dimensions(), (24, 32));
+    a.remove_entry(&project, std::slice::from_ref(&project));
+    assert!(project.is_file() && flat.is_file());
+    a.remove_entry(&project, &util::library_files(&project));
+    assert!(a.docs.is_empty());
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn quick_export_all_formats_and_read_back_unicode_paths() {
+    let dir = util::test_dir("formats");
+    let mut a = App::create(
+        0,
+        Settings {
+            auto_dir: Some(dir.clone()),
+            file_prefix: "Bild für Köln 日本語".into(),
+            ..Default::default()
+        },
+        None,
+        None,
+    );
+    a.add_doc(sample(), None);
+    for &fmt in SaveFormat::all() {
+        a.settings.save_format = fmt;
+        a.quick_save();
+        let path = a.doc().unwrap().external_path.as_ref().unwrap().clone();
+        assert_eq!(path.extension().unwrap(), fmt.ext());
+        assert!(path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("Bild für Köln 日本語"));
+        let mut reader = App::create(0, Settings::default(), None, None);
+        reader.open_path(path);
+        let d = reader
+            .doc()
+            .unwrap_or_else(|| panic!("{fmt:?}: {}", reader.status));
+        assert_eq!(
+            d.base.dimensions(),
+            if fmt == SaveFormat::Ico {
+                (32, 32)
+            } else {
+                (32, 24)
+            }
+        );
+        assert!(!d.dirty());
+    }
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 9);
+    std::fs::remove_dir_all(dir).unwrap();
 }

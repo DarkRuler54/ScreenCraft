@@ -374,8 +374,8 @@ pub fn filter(img: &RgbaImage, kind: FilterKind, amount: f32) -> RgbaImage {
         }
         FilterKind::Invert => {
             for p in out.pixels_mut() {
-                for c in 0..3 {
-                    p.0[c] = 255 - p.0[c];
+                for channel in &mut p.0[..3] {
+                    *channel = 255 - *channel;
                 }
             }
         }
@@ -398,19 +398,17 @@ fn luma(c: [u8; 4]) -> u8 {
 pub fn caption(img: &RgbaImage, text: &str, top: bool, size: f32, fg: Col, bg: Col) -> RgbaImage {
     let px = render::pt_to_px(size);
     let (font, _, _) = render::get_font("Segoe UI", false, false);
-    let lay = render::layout_text(&font, px, text, Some(img.width() as f32 - 20.0));
+    let padding = (img.width().saturating_sub(1) / 2).min(10) as f32;
+    let width = img.width() as f32 - 2. * padding;
+    let lay = render::layout_text(&font, px, text, Some(width));
     let band = (lay.line_h * lay.lines.len() as f32 + 16.0).ceil() as u32;
     let mut out = RgbaImage::from_pixel(img.width(), img.height() + band, Rgba(bg));
     imageops::overlay(&mut out, img, 0, if top { band as i64 } else { 0 });
     let mut pm = to_pixmap(&out);
     let y0 = if top { 0.0 } else { img.height() as f32 };
-    let area = Rect::from_xywh(
-        10.0,
-        y0 + 8.0,
-        img.width() as f32 - 20.0,
-        band as f32 - 16.0,
-    )
-    .unwrap();
+    let Some(area) = Rect::from_xywh(padding, y0 + 8.0, width, band as f32 - 16.0) else {
+        return out;
+    };
     let spec = TextSpec {
         text,
         family: "Segoe UI",
@@ -538,6 +536,18 @@ pub fn color_replace(img: &RgbaImage, from: Col, to: Col, tol: f32, swap: bool) 
     out
 }
 
+pub fn scaled_size(w: u32, h: u32, percent: f32) -> (u32, u32) {
+    let scale = |n: u32| ((n as f32 * percent / 100.).round() as u32).max(1);
+    (scale(w), scale(h))
+}
+
+/// Bound both axes, including the dimension calculated from the aspect ratio.
+pub fn proportional_size(w: u32, h: u32, requested_w: u32) -> (u32, u32) {
+    let k = (requested_w as f64 / w.max(1) as f64).min(16000. / w.max(h).max(1) as f64);
+    let scale = |n: u32| ((n as f64 * k).round() as u32).clamp(1, 16000);
+    (scale(w), scale(h))
+}
+
 pub fn resize(img: &RgbaImage, w: u32, h: u32) -> RgbaImage {
     imageops::resize(img, w.max(1), h.max(1), imageops::FilterType::Lanczos3)
 }
@@ -645,6 +655,9 @@ pub fn trim(img: &RgbaImage) -> RgbaImage {
     while top < h - 1 && (0..w).all(|x| same(x, top)) {
         top += 1;
     }
+    if top == h - 1 && (0..w).all(|x| same(x, top)) {
+        return img.clone();
+    }
     let mut bottom = h - 1;
     while bottom > top && (0..w).all(|x| same(x, bottom)) {
         bottom -= 1;
@@ -671,8 +684,10 @@ pub fn page_curl(img: &RgbaImage, size_pct: f32) -> RgbaImage {
     pb.line_to(w, h);
     pb.close();
     if let Some(p) = pb.finish() {
-        let mut paint = Paint::default();
-        paint.blend_mode = BlendMode::Clear;
+        let paint = Paint {
+            blend_mode: BlendMode::Clear,
+            ..Default::default()
+        };
         pm.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
     }
     // the curled flap
@@ -871,14 +886,44 @@ pub fn cut_out(
                 let p = out.get_pixel_mut(x as u32, y as u32);
                 if edge_kind == CutEdge::Fade {
                     let f = (g.abs() as f32 / gap as f32).clamp(0.0, 1.0);
-                    for c in 0..3 {
-                        p.0[c] = (p.0[c] as f32 * f + 255.0 * (1.0 - f)) as u8;
+                    for channel in &mut p.0[..3] {
+                        *channel = (*channel as f32 * f + 255.0 * (1.0 - f)) as u8;
                     }
                 } else {
-                    p.0[3] = 0;
+                    p.0 = [0; 4];
                 }
             }
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrow_crops_accept_captions_and_uniform_auto_trim_preserves_dimensions() {
+        for w in [1, 2, 8, 19, 20, 21, 100] {
+            let img = RgbaImage::from_pixel(w, 16, Rgba([40, 100, 160, 255]));
+            assert_eq!(trim(&img), img);
+            for top in [true, false] {
+                let labeled = caption(&img, "Schritt 1", top, 12., [255; 4], [0, 0, 0, 255]);
+                assert_eq!(labeled.width(), w);
+                assert!(labeled.height() > img.height());
+            }
+            for filter_kind in FilterKind::all() {
+                assert_eq!(
+                    filter(&img, *filter_kind, 50.).dimensions(),
+                    img.dimensions()
+                );
+            }
+            for edge_kind in EdgeKind::all() {
+                assert_eq!(
+                    edge(&img, *edge_kind, 10, [true; 4], false).dimensions(),
+                    img.dimensions()
+                );
+            }
+        }
+    }
 }

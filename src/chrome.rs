@@ -32,10 +32,7 @@ impl App {
                         .min_size(vec2(110.0, 26.0));
                         if ui
                             .add(cap)
-                            .on_hover_text(format!(
-                                "Aufnahmefenster öffnen ({})",
-                                self.settings.hotkey.label()
-                            ))
+                            .on_hover_text("Aufnahmefenster öffnen (Strg+N)")
                             .clicked()
                         {
                             self.capture_open = true;
@@ -249,23 +246,23 @@ impl App {
                 }
                 ui.separator();
                 if ui.button("90° nach rechts drehen").clicked() {
-                    self.apply_image_op(|i| image::imageops::rotate90(i));
+                    self.apply_image_op(image::imageops::rotate90);
                     ui.close_menu();
                 }
                 if ui.button("90° nach links drehen").clicked() {
-                    self.apply_image_op(|i| image::imageops::rotate270(i));
+                    self.apply_image_op(image::imageops::rotate270);
                     ui.close_menu();
                 }
                 if ui.button("180° drehen").clicked() {
-                    self.apply_image_op(|i| image::imageops::rotate180(i));
+                    self.apply_image_op(image::imageops::rotate180);
                     ui.close_menu();
                 }
                 if ui.button("Horizontal spiegeln").clicked() {
-                    self.apply_image_op(|i| image::imageops::flip_horizontal(i));
+                    self.apply_image_op(image::imageops::flip_horizontal);
                     ui.close_menu();
                 }
                 if ui.button("Vertikal spiegeln").clicked() {
-                    self.apply_image_op(|i| image::imageops::flip_vertical(i));
+                    self.apply_image_op(image::imageops::flip_vertical);
                     ui.close_menu();
                 }
                 ui.separator();
@@ -364,10 +361,10 @@ impl App {
                 .clicked()
             {
                 if let Some(d) = self.doc() {
-                    let p = d
-                        .external_path
-                        .clone()
-                        .unwrap_or_else(|| d.lib_path.with_extension("png"));
+                    let p = d.external_path.clone().unwrap_or_else(|| {
+                        let ext = if d.kind == DocKind::Gif { "gif" } else { "png" };
+                        crate::util::library_path(&d.lib_path, ext)
+                    });
                     crate::util::open_in_explorer(&p);
                 }
                 ui.close_menu();
@@ -467,7 +464,7 @@ impl App {
         };
         let base =
             crate::util::unique_base(&self.settings.output_dir(), &self.settings.file_prefix);
-        let path = base.with_extension(ext);
+        let path = crate::util::library_path(&base, ext);
         self.write_to(path);
     }
 
@@ -744,7 +741,7 @@ impl App {
                                 if ui
                                     .add(
                                         egui::DragValue::new(&mut z)
-                                            .range(5.0..=1600.0)
+                                            .range(0.1..=1600.0)
                                             .suffix(" %")
                                             .speed(1.0),
                                     )
@@ -813,7 +810,7 @@ impl App {
             egui::Window::new("Tastenkürzel").collapsible(false).open(&mut open).show(ctx, |ui| {
                 egui::Grid::new("keys").num_columns(2).striped(true).show(ui, |ui| {
                     let rows = [
-                        (self.settings.hotkey.label(), "Aufnahme starten (überall in Windows)"),
+                        (self.settings.hotkey.label(), if self.settings.hotkey == Hotkey::None { "Globales Tastenkürzel deaktiviert" } else if self.hotkey_ok { "Aufnahme starten (überall in Windows)" } else { "Tastenkürzel belegt" }),
                         ("Strg+Umschalt+C", "Aufnahme starten (im Programm)"),
                         ("Strg+N", "Aufnahmefenster öffnen"),
                         ("Strg+Z / Strg+Y", "Rückgängig / Wiederholen"),
@@ -936,7 +933,7 @@ impl App {
                     self.dialogs.canvas_h,
                     self.dialogs.canvas_col,
                 );
-                if let Some(d) = self.doc_mut() {
+                if let Some(d) = self.doc_mut().filter(|d| d.kind == DocKind::Image) {
                     d.checkpoint();
                     let mut out = image::RgbaImage::from_pixel(w, h, image::Rgba(col));
                     let dx = (w as i64 - d.w() as i64) / 2;
@@ -947,6 +944,8 @@ impl App {
                         o.translate([dx as f32, dy as f32]);
                     }
                     d.touch_base();
+                    self.clear_pixsel();
+                    self.crop = (self.tool == Tool::Crop).then_some([0., 0., w as f32, h as f32]);
                 }
                 self.fit_pending = true;
                 open = false;
@@ -968,11 +967,8 @@ impl App {
                     });
                     if self.fx.scale_by_pct {
                         ui.add(egui::Slider::new(&mut self.fx.scale_pct, 5.0..=400.0).suffix(" %"));
-                        ui.label(format!(
-                            "Neue Größe: {} × {} px",
-                            (dw as f32 * self.fx.scale_pct / 100.0) as u32,
-                            (dh as f32 * self.fx.scale_pct / 100.0) as u32
-                        ));
+                        let (w, h) = effects::scaled_size(dw, dh, self.fx.scale_pct);
+                        ui.label(format!("Neue Größe: {w} × {h} px"));
                     } else {
                         ui.checkbox(&mut self.fx.keep_ratio, "Seitenverhältnis beibehalten");
                         ui.horizontal(|ui| {
@@ -982,9 +978,8 @@ impl App {
                                 .changed()
                                 && self.fx.keep_ratio
                             {
-                                self.fx.scale_h = ((self.fx.scale_w as f32) * dh as f32 / dw as f32)
-                                    .round()
-                                    as u32;
+                                (self.fx.scale_w, self.fx.scale_h) =
+                                    effects::proportional_size(dw, dh, self.fx.scale_w);
                             }
                             ui.label("Höhe");
                             if ui
@@ -992,9 +987,8 @@ impl App {
                                 .changed()
                                 && self.fx.keep_ratio
                             {
-                                self.fx.scale_w = ((self.fx.scale_h as f32) * dw as f32 / dh as f32)
-                                    .round()
-                                    as u32;
+                                (self.fx.scale_h, self.fx.scale_w) =
+                                    effects::proportional_size(dh, dw, self.fx.scale_h);
                             }
                         });
                     }
@@ -1004,15 +998,13 @@ impl App {
                 });
             if apply {
                 let (w, h) = if self.fx.scale_by_pct {
-                    (
-                        (dw as f32 * self.fx.scale_pct / 100.0).max(1.0) as u32,
-                        (dh as f32 * self.fx.scale_pct / 100.0).max(1.0) as u32,
-                    )
+                    effects::scaled_size(dw, dh, self.fx.scale_pct)
                 } else {
                     (self.fx.scale_w, self.fx.scale_h)
                 };
-                self.apply_image_op(|i| effects::resize(i, w, h));
-                open = false;
+                if self.resize_image(w, h) {
+                    open = false;
+                }
             }
             self.dialogs.resize = open;
         }
@@ -1058,6 +1050,17 @@ impl App {
         if self.dialogs.settings {
             self.settings_window(ctx);
         }
+    }
+
+    pub(crate) fn resize_image(&mut self, w: u32, h: u32) -> bool {
+        if !(1..=16000).contains(&w) || !(1..=16000).contains(&h) {
+            self.set_status("Die Bildgröße muss je Seite zwischen 1 und 16.000 Pixeln liegen.");
+            return false;
+        }
+        if self.doc().is_some_and(|d| d.base.dimensions() != (w, h)) {
+            self.apply_image_op(|i| effects::resize(i, w, h));
+        }
+        true
     }
 
     fn settings_window(&mut self, ctx: &Context) {
@@ -1107,8 +1110,15 @@ impl App {
                         });
                         ui.end_row();
                         ui.label("");
-                        ui.label(if self.hotkey_ok { RichText::new("✔ aktiv").color(Color32::from_rgb(0x0C, 0xBB, 0x5B)) } else { RichText::new("✖ von anderem Programm belegt").color(capture_red()) });
+                        ui.label(if s.hotkey == Hotkey::None { RichText::new("Deaktiviert") }
+                            else if self.hotkey_ok { RichText::new("✔ aktiv").color(Color32::from_rgb(0x0C, 0xBB, 0x5B)) }
+                            else { RichText::new("✖ von anderem Programm belegt").color(capture_red()) });
                         ui.end_row();
+                        if !self.hotkey_ok || s.hotkey == Hotkey::PrintScreen {
+                            ui.label("Alternative");
+                            ui.label("Im Editor mit Strg+Umschalt+C aufnehmen.");
+                            ui.end_row();
+                        }
                         ui.label("Auswahl");
                         changed |= ui.checkbox(&mut s.magnifier, "Vergrößerungsfenster anzeigen").changed();
                         ui.end_row();

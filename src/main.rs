@@ -25,6 +25,28 @@ mod util;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+// egui-winit consumes Ctrl+V even when the clipboard has only an image and
+// emits no Paste event in that case. Remember the shortcut on key-down in
+// our own event loop. Do not intercept text input or other windows' actions.
+thread_local! {
+    static IMAGE_PASTE: std::cell::Cell<Option<isize>> = const { std::cell::Cell::new(None) };
+}
+
+fn image_paste_message(msg: &windows::Win32::UI::WindowsAndMessaging::MSG) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyState, VK_CONTROL, VK_INSERT, VK_SHIFT, VK_V,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN;
+    if msg.message != WM_KEYDOWN || msg.lParam.0 & (1 << 30) != 0 {
+        return false;
+    }
+    let key = msg.wParam.0 as u16;
+    unsafe {
+        (key == VK_V.0 && GetKeyState(VK_CONTROL.0.into()) < 0)
+            || (key == VK_INSERT.0 && GetKeyState(VK_SHIFT.0.into()) < 0)
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let mut screenshot: Option<PathBuf> = None;
@@ -142,6 +164,39 @@ fn selftest(dir: PathBuf) {
     let _ = std::fs::write(dir.join("report.txt"), rep);
 }
 
+fn editor_rect(work: egui::Rect) -> egui::Rect {
+    // Leave room for non-client borders, the title bar and possible shadows.
+    let size = (work.size() - egui::vec2(32., 64.))
+        .max(egui::vec2(900., 560.))
+        .min(egui::vec2(1360., 860.));
+    let offset = ((work.size() - size - egui::vec2(16., 40.)) * 0.5).max(egui::Vec2::ZERO);
+    egui::Rect::from_min_size(work.min + offset, size)
+}
+
+fn primary_work_area() -> Option<egui::Rect> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::HiDpi::GetDpiForSystem;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+    let mut work = RECT::default();
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(std::ptr::addr_of_mut!(work).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .ok()?;
+        let scale = GetDpiForSystem().max(96) as f32 / 96.;
+        let pt = |x: i32, y: i32| egui::pos2(x as f32 / scale, y as f32 / scale);
+        Some(egui::Rect::from_min_max(
+            pt(work.left, work.top),
+            pt(work.right, work.bottom),
+        ))
+    }
+}
+
 fn run_gui(screenshot: Option<PathBuf>, open_files: Vec<PathBuf>) -> eframe::Result<()> {
     let view = screenshot
         .as_ref()
@@ -168,9 +223,27 @@ fn run_gui(screenshot: Option<PathBuf>, open_files: Vec<PathBuf>) -> eframe::Res
         {
             vb = vb.with_window_level(egui::WindowLevel::AlwaysOnBottom);
         }
+    } else if let Some(work) = primary_work_area() {
+        let rect = editor_rect(work);
+        vb = vb.with_inner_size(rect.size()).with_position(rect.min);
+        if work.width() < 916. || work.height() < 600. {
+            vb = vb.with_maximized(true);
+        }
     }
     let options = eframe::NativeOptions {
         viewport: vb,
+        event_loop_builder: Some(Box::new(|builder| {
+            use winit::platform::windows::EventLoopBuilderExtWindows;
+            builder.with_msg_hook(|message| {
+                // winit passes a live MSG valid for the duration of this call.
+                let msg =
+                    unsafe { &*message.cast::<windows::Win32::UI::WindowsAndMessaging::MSG>() };
+                if image_paste_message(msg) {
+                    IMAGE_PASTE.set(Some(msg.hwnd.0 as isize));
+                }
+                false
+            });
+        })),
         ..Default::default()
     };
     eframe::run_native(

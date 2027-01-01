@@ -35,8 +35,7 @@ impl App {
                     self.fit_pending = false;
                     let z = ((rect.width() - 40.0) / w)
                         .min((rect.height() - 40.0) / h)
-                        .min(1.0)
-                        .max(0.02);
+                        .clamp(0.001, 1.0);
                     self.zoom = z;
                     self.pan = (rect.size() - vec2(w, h) * z) / 2.0;
                 }
@@ -152,7 +151,8 @@ impl App {
         }
         let base = self.base_cache.as_ref().unwrap().2.clone();
         let pm = match active {
-            Some(a) if a + 1 == d.objs.len() => {
+            // Moving a cover can change the pixels sampled by earlier objects.
+            Some(a) if a + 1 == d.objs.len() && !render::has_cover(&d.objs) => {
                 let ok = matches!(&self.layer_cache, Some((id, i, seq, br, _)) if *id == d.id && *i == a && *seq == self.drag_seq && *br == d.base_rev);
                 if !ok {
                     self.layer_cache = Some((
@@ -170,8 +170,9 @@ impl App {
             _ => render::render_doc(&base, &d.objs, None),
         };
         let maxd = pm.width().max(pm.height());
-        let pm = if maxd > MAX_TEX {
-            let k = MAX_TEX as f32 / maxd as f32;
+        let max_side = ctx.input(|i| i.max_texture_side as u32).min(MAX_TEX);
+        let pm = if maxd > max_side {
+            let k = max_side as f32 / maxd as f32;
             let (nw, nh) = (
                 ((pm.width() as f32 * k) as u32).max(1),
                 ((pm.height() as f32 * k) as u32).max(1),
@@ -256,11 +257,11 @@ impl App {
             }
         }
         if resp.drag_stopped_by(egui::PointerButton::Primary) {
-            let pp = resp
-                .interact_pointer_pos()
-                .map(to_img)
-                .unwrap_or([0.0, 0.0]);
-            self.on_release(pp);
+            // The final movement and release can arrive in the same frame.
+            if let Some(pp) = resp.interact_pointer_pos() {
+                self.on_drag(to_img(pp), shift);
+            }
+            self.on_release();
         }
         if resp.double_clicked() {
             if let Some(pp) = resp.interact_pointer_pos() {
@@ -274,7 +275,7 @@ impl App {
         if resp.secondary_clicked() {
             if let Some(pp) = resp.interact_pointer_pos() {
                 if let Some(i) = self.hit_test(to_img(pp)) {
-                    self.selected = Some(i);
+                    self.select_obj(i);
                 }
             }
         }
@@ -363,6 +364,10 @@ impl App {
     }
 
     fn select_obj(&mut self, i: usize) {
+        if self.selected != Some(i) {
+            self.last_prop_edit = Instant::now() - Duration::from_secs(5);
+        }
+        self.clear_pixsel();
         self.selected = Some(i);
         if let Some(o) = self.doc().and_then(|d| d.objs.get(i)).cloned() {
             let t = o.tool();
@@ -374,6 +379,7 @@ impl App {
     }
 
     fn push_obj(&mut self, kind: ObjKind, style: Style) -> usize {
+        self.last_prop_edit = Instant::now() - Duration::from_secs(5);
         let d = self.doc_mut().unwrap();
         d.checkpoint();
         d.objs.push(Obj { kind, style });
@@ -731,7 +737,7 @@ impl App {
         let _ = tool;
     }
 
-    fn on_release(&mut self, _p: P) {
+    fn on_release(&mut self) {
         let drag = std::mem::replace(&mut self.drag, Drag::None);
         let zoom = self.zoom;
         match drag {
@@ -808,18 +814,20 @@ impl App {
                 }
                 if remove {
                     if let Some(d) = self.doc_mut() {
-                        d.objs.remove(idx);
-                        d.undo.pop();
-                        d.touch();
+                        d.discard_change();
                     }
                     self.selected = None;
                 } else {
                     // simplify takes the average colour of what it covers
-                    let base = self.base_cache.as_ref().map(|b| b.2.clone());
-                    if let (Some(base), Some(d)) = (base, self.doc_mut()) {
-                        if let Some(o) = d.objs.get_mut(idx) {
-                            if let ObjKind::Simplify { r, color } = &mut o.kind {
-                                *color = render::average_color(&base, *r);
+                    if let (Some((_, _, base)), Some(d)) = (&self.base_cache, self.doc()) {
+                        if let Some(ObjKind::Simplify { r, .. }) = d.objs.get(idx).map(|o| &o.kind)
+                        {
+                            let covered = render::has_cover(&d.objs)
+                                .then(|| render::covered_source(base, &d.objs));
+                            let avg = render::average_color(covered.as_ref().unwrap_or(base), *r);
+                            let d = self.doc_mut().unwrap();
+                            if let ObjKind::Simplify { color, .. } = &mut d.objs[idx].kind {
+                                *color = avg;
                                 d.touch();
                             }
                         }
@@ -950,12 +958,18 @@ impl App {
             let is_text = self.doc().map(|d| d.objs[i].is_text()).unwrap_or(false);
             if is_text {
                 self.select_obj(i);
-                self.doc_mut().unwrap().checkpoint();
-                self.editing_text = Some(i);
-                self.text_focus = false;
+                self.edit_existing_text(i);
             }
         } else {
             self.on_click(p, false);
+        }
+    }
+
+    pub(crate) fn edit_existing_text(&mut self, i: usize) {
+        if self.editing_text != Some(i) {
+            self.drag_seq += 1;
+            self.editing_text = Some(i);
+            self.text_focus = false;
         }
     }
 
@@ -980,7 +994,7 @@ impl App {
     pub fn reorder(&mut self, front: bool) {
         let Some(i) = self.selected else { return };
         let Some(d) = self.doc_mut() else { return };
-        if i >= d.objs.len() {
+        if i >= d.objs.len() || (front && i + 1 == d.objs.len()) || (!front && i == 0) {
             return;
         }
         d.checkpoint();
@@ -994,6 +1008,9 @@ impl App {
         };
         d.touch();
         self.selected = Some(ni);
+        if self.editing_text == Some(i) {
+            self.editing_text = Some(ni);
+        }
     }
 
     pub fn duplicate_selected(&mut self) {
@@ -1010,6 +1027,8 @@ impl App {
         d.objs.push(o);
         d.touch();
         self.selected = Some(d.objs.len() - 1);
+        self.editing_text = None;
+        self.last_prop_edit = Instant::now() - Duration::from_secs(5);
     }
 
     // ------------------------------------------------------------------ pixel tools
@@ -1137,7 +1156,7 @@ impl App {
         }
         let (w, h) = (d.w(), d.h());
         if self.tool != Tool::Selection && self.tool != Tool::MagicWand {
-            self.tool = Tool::Selection;
+            self.set_tool(Tool::Selection);
         }
         self.set_pixsel(
             vec![255; (w * h) as usize],
@@ -1148,16 +1167,34 @@ impl App {
         );
     }
 
+    pub(crate) fn selection_overlaps_objects(&self) -> bool {
+        let (Some(ps), Some(d)) = (&self.pixsel, self.doc()) else {
+            return false;
+        };
+        let [x0, y0, x1, y1] = ps.bbox.map(|v| v as f32);
+        d.objs.iter().any(|o| {
+            let [l, t, r, b] = o.bounds();
+            let pad = if o.style.shadow { 10. } else { 0. };
+            l - pad < x1 && t - pad < y1 && r + pad > x0 && b + pad > y0
+        })
+    }
+
     fn pixsel_image(&self) -> Option<(RgbaImage, [u32; 4])> {
         let ps = self.pixsel.as_ref()?;
         let d = self.doc()?;
+        if (ps.w, ps.h) != d.base.dimensions() {
+            return None;
+        }
+        // Even Ctrl+A followed by Ctrl+C must include covers and other annotations.
+        let flat = (!d.objs.is_empty()).then(|| render::flatten(&d.base, &d.objs));
+        let source = flat.as_ref().unwrap_or(&d.base);
         let [x0, y0, x1, y1] = ps.bbox;
         let mut out = RgbaImage::new(x1 - x0, y1 - y0);
         for y in y0..y1 {
             for x in x0..x1 {
                 let m = ps.mask[(y * ps.w + x) as usize];
                 if m > 0 && x < d.w() && y < d.h() {
-                    let mut px = *d.base.get_pixel(x, y);
+                    let mut px = *source.get_pixel(x, y);
                     px.0[3] = (px.0[3] as u32 * m as u32 / 255) as u8;
                     if px.0[3] == 0 {
                         px.0 = [0; 4];
@@ -1170,6 +1207,7 @@ impl App {
     }
 
     pub fn delete_pixsel(&mut self) {
+        let merge = self.selection_overlaps_objects();
         let Some(ps) = self.pixsel.take() else { return };
         self.pixsel_tex = None;
         let Some(d) = self.doc_mut() else { return };
@@ -1177,6 +1215,10 @@ impl App {
             return;
         }
         d.checkpoint();
+        if merge {
+            d.base = Arc::new(render::flatten(&d.base, &d.objs));
+            d.objs.clear();
+        }
         let img = Arc::make_mut(&mut d.base);
         for (px, m) in img.pixels_mut().zip(ps.mask.iter()) {
             if *m > 0 {
@@ -1189,29 +1231,46 @@ impl App {
         d.touch_base();
     }
 
-    pub fn copy_selection_or_all(&mut self) {
-        if let Some((img, _)) = self.pixsel_image() {
-            self.copy_image(&img);
-            return;
+    fn image_to_copy(&self) -> Option<RgbaImage> {
+        if self.pixsel.is_some() {
+            return self.pixsel_image().map(|(img, _)| img);
         }
+        let d = self.doc()?;
         if let Some(i) = self.selected {
-            if let Some(o) = self.doc().and_then(|d| d.objs.get(i)) {
-                if let ObjKind::Image { img, .. } = &o.kind {
-                    let im = (*img.0).clone();
-                    self.copy_image(&im);
-                    return;
+            if let Some(ObjKind::Image { r, .. }) = d.objs.get(i).map(|o| &o.kind) {
+                // A pasted image can extend outside the canvas or be covered by
+                // a later object. Never copy its uncropped, unredacted source.
+                let [l, t, r, b] = norm(*r);
+                let (x0, y0) = (l.floor() as u32, t.floor() as u32);
+                let (x1, y1) = ((r.ceil() as u32).min(d.w()), (b.ceil() as u32).min(d.h()));
+                if x0 >= x1 || y0 >= y1 {
+                    return None;
                 }
+                let flat = self.flattened()?;
+                return Some(image::imageops::crop_imm(&flat, x0, y0, x1 - x0, y1 - y0).to_image());
             }
         }
-        self.copy_all();
+        self.flattened()
+    }
+
+    pub fn copy_selection_or_all(&mut self) {
+        if let Some(img) = self.image_to_copy() {
+            self.copy_image(&img);
+        }
     }
 
     pub fn cut_selection(&mut self) {
-        if self.pixsel.is_some() {
-            self.copy_selection_or_all();
-            self.delete_pixsel();
-        } else if self.selected.is_some() {
-            self.copy_selection_or_all();
+        self.cut_selection_with(Self::copy_image);
+    }
+
+    fn cut_selection_with(&mut self, copy: impl FnOnce(&mut Self, &RgbaImage) -> bool) {
+        if self.pixsel.is_none() && self.selected.is_none() {
+            return;
+        }
+        if let Some(img) = self.image_to_copy() {
+            if !copy(self, &img) {
+                return;
+            }
             self.delete_selected();
         }
     }
@@ -1221,6 +1280,7 @@ impl App {
         let [x0, y0, x1, y1] = ps.bbox;
         self.crop = Some([x0 as f32, y0 as f32, x1 as f32, y1 as f32]);
         self.apply_crop();
+        self.crop = None;
         self.clear_pixsel();
     }
 
@@ -1229,19 +1289,8 @@ impl App {
         let Some((img, bb)) = self.pixsel_image() else {
             return;
         };
-        let ps = self.pixsel.take().unwrap();
-        self.pixsel_tex = None;
+        self.delete_pixsel();
         let d = self.doc_mut().unwrap();
-        d.checkpoint();
-        let base = Arc::make_mut(&mut d.base);
-        for (px, m) in base.pixels_mut().zip(ps.mask.iter()) {
-            if *m > 0 {
-                px.0[3] = (px.0[3] as u32 * (255 - *m as u32) / 255) as u8;
-                if px.0[3] == 0 {
-                    px.0 = [0; 4];
-                }
-            }
-        }
         d.objs.push(Obj {
             kind: ObjKind::Image {
                 r: [bb[0] as f32, bb[1] as f32, bb[2] as f32, bb[3] as f32],
@@ -1252,8 +1301,8 @@ impl App {
                 ..Default::default()
             },
         });
-        d.touch_base();
         let i = d.objs.len() - 1;
+        self.set_tool(Tool::Move);
         self.selected = Some(i);
         self.drag_seq += 1;
         self.drag = Drag::Move { idx: i, last: p };
@@ -1267,7 +1316,7 @@ impl App {
         let y0 = n[1].max(0.0).round() as u32;
         let x1 = (n[2].round() as u32).min(d.w());
         let y1 = (n[3].round() as u32).min(d.h());
-        if x1 <= x0 + 1 || y1 <= y0 + 1 || (x0 == 0 && y0 == 0 && x1 == d.w() && y1 == d.h()) {
+        if x1 <= x0 || y1 <= y0 || (x0 == 0 && y0 == 0 && x1 == d.w() && y1 == d.h()) {
             return;
         }
         d.checkpoint();
@@ -1296,8 +1345,12 @@ impl App {
         } else {
             (a[0].min(b[0]), a[0].max(b[0]))
         };
-        let s = s.max(0.0) as u32;
-        let e = e.max(0.0) as u32;
+        let limit = if horizontal { d.h() } else { d.w() };
+        let s = (s as u32).min(limit);
+        let e = (e as u32).min(limit);
+        if s >= e || e - s == limit {
+            return;
+        }
         d.checkpoint();
         let flat = render::flatten(&d.base, &d.objs);
         d.base = Arc::new(effects::cut_out(&flat, horizontal, s, e, edge));
@@ -1511,14 +1564,13 @@ impl App {
             }
         }
         // pixel selection
-        if self.pixsel.is_some() {
+        if let Some(ps) = &self.pixsel {
             if self.pixsel_tex.is_none() {
-                let ps = self.pixsel.as_ref().unwrap();
                 let [x0, y0, x1, y1] = ps.bbox;
                 let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
                 let max_side = 2048usize;
-                let step = ((w.max(h) + max_side - 1) / max_side).max(1);
-                let (tw, th) = ((w + step - 1) / step, (h + step - 1) / step);
+                let step = w.max(h).div_ceil(max_side).max(1);
+                let (tw, th) = (w.div_ceil(step), h.div_ceil(step));
                 let mut img = egui::ColorImage::new([tw.max(1), th.max(1)], Color32::TRANSPARENT);
                 for ty in 0..th {
                     for tx in 0..tw {
@@ -1534,7 +1586,6 @@ impl App {
                     .load_texture("pixsel", img, egui::TextureOptions::NEAREST);
                 self.pixsel_tex = Some(tex);
             }
-            let ps = self.pixsel.as_ref().unwrap();
             let bb = Rect::from_min_max(
                 to_scr([ps.bbox[0] as f32, ps.bbox[1] as f32]),
                 to_scr([ps.bbox[2] as f32, ps.bbox[3] as f32]),
@@ -1566,7 +1617,9 @@ impl App {
             if let Some(hp) = hover {
                 let r = self.style().stroke / 2.0 * zoom;
                 painter.circle_stroke(hp, r, Stroke::new(1.0_f32, Color32::BLACK));
-                painter.circle_stroke(hp, r - 1.0, Stroke::new(1.0_f32, Color32::WHITE));
+                if r > 1.0 {
+                    painter.circle_stroke(hp, r - 1.0, Stroke::new(1.0_f32, Color32::WHITE));
+                }
             }
         }
     }
@@ -1590,13 +1643,20 @@ impl App {
         let before = text.clone();
         let mut done = false;
         let want_focus = !self.text_focus;
-        egui::Area::new(egui::Id::new("text_edit"))
+        // Isolate cursor and text undo history for each edit session. The
+        // document checkpoint is only needed when the user actually types.
+        let session = egui::Id::new(("text_edit", self.doc().unwrap().id, i, self.drag_seq));
+        egui::Area::new(session)
             .fixed_pos(pos)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.label(egui::RichText::new("Text").size(11.0));
                     let te = egui::TextEdit::multiline(&mut text)
+                        .return_key(egui::KeyboardShortcut::new(
+                            egui::Modifiers::SHIFT,
+                            egui::Key::Enter,
+                        ))
                         .desired_width((rw(n) * self.zoom).clamp(220.0, 460.0))
                         .desired_rows(2)
                         .hint_text("Text eingeben …");
@@ -1617,10 +1677,6 @@ impl App {
                     if resp.has_focus()
                         && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift)
                     {
-                        // plain Enter finishes; the newline it typed is removed
-                        if text.ends_with('\n') {
-                            text.pop();
-                        }
                         done = true;
                     }
                 });
@@ -1628,6 +1684,19 @@ impl App {
         self.text_focus = true;
         if text != before {
             if let Some(d) = self.doc_mut() {
+                let first_change = ctx.data_mut(|data| {
+                    let id = egui::Id::new("last_text_change");
+                    let first = data.get_temp::<egui::Id>(id) != Some(session);
+                    data.insert_temp(id, session);
+                    first
+                });
+                let just_created = before.is_empty()
+                    && d.undo.last().is_some_and(|s| s.objs.len() == i)
+                    && d.dirty()
+                    && d.redo.is_empty();
+                if first_change && !just_created {
+                    d.checkpoint();
+                }
                 if let Some(t) = d.objs.get_mut(i).and_then(|o| o.text_mut()) {
                     *t = text;
                 }
@@ -1679,5 +1748,288 @@ fn erase_seg(img: &mut RgbaImage, a: P, b: P, r: f32) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::Settings;
+
+    fn editor() -> App {
+        let mut app = App::create(0, Settings::default(), None, None);
+        app.add_doc(
+            RgbaImage::from_pixel(96, 64, image::Rgba([210, 80, 65, 255])),
+            None,
+        );
+        app
+    }
+
+    fn cover(app: &mut App) {
+        app.push_obj(
+            ObjKind::Blur {
+                r: [4., 4., 32., 24.],
+            },
+            Style {
+                blur: BlurKind::Solid,
+                bg: [0; 4],
+                opacity: 7,
+                ..Default::default()
+            },
+        );
+    }
+
+    #[test]
+    fn copy_cut_and_move_use_visible_pixels_and_restore_objects_on_undo() {
+        let mut app = editor();
+        cover(&mut app);
+        let before = app.flattened().unwrap();
+        app.select_all_pixels();
+        assert_eq!(app.image_to_copy().unwrap(), before);
+        app.make_pixsel_shape([6., 6., 20., 16.], SelShape::Rect, &[]);
+        let pixels = app.image_to_copy().unwrap();
+        assert_eq!(pixels.dimensions(), (14, 10));
+        assert!(pixels.pixels().all(|p| p.0 == [0, 0, 0, 255]));
+        let rev = app.doc().unwrap().rev;
+        app.cut_selection_with(|_, _| false);
+        assert_eq!(app.doc().unwrap().rev, rev);
+        assert!(app.pixsel.is_some());
+        app.cut_selection_with(|_, img| img == &pixels);
+        assert_eq!(app.flattened().unwrap().get_pixel(7, 7).0, [0; 4]);
+        app.undo();
+        assert_eq!(app.doc().unwrap().objs.len(), 1);
+        assert_eq!(app.flattened().unwrap(), before);
+        app.make_pixsel_shape([6., 6., 20., 16.], SelShape::Rect, &[]);
+        app.on_press([8., 8.], false);
+        app.on_drag([48., 8.], false);
+        app.on_release();
+        assert_eq!(app.flattened().unwrap().get_pixel(48, 8).0, [0, 0, 0, 255]);
+        assert_eq!(app.flattened().unwrap().get_pixel(8, 8).0, [0; 4]);
+        app.undo();
+        assert_eq!(app.flattened().unwrap(), before);
+    }
+
+    #[test]
+    fn selected_pasted_picture_is_clipped_and_failed_cut_keeps_it() {
+        let mut app = editor();
+        let idx = app.push_obj(
+            ObjKind::Image {
+                r: [-4., 0., 40., 24.],
+                img: SImg(Arc::new(RgbaImage::from_pixel(
+                    44,
+                    24,
+                    image::Rgba([2, 4, 6, 255]),
+                ))),
+            },
+            Style {
+                shadow: false,
+                ..Default::default()
+            },
+        );
+        cover(&mut app);
+        app.select_obj(idx);
+        let copy = app.image_to_copy().unwrap();
+        assert_eq!(copy.dimensions(), (40, 24));
+        assert_eq!(copy.get_pixel(7, 7).0, [0, 0, 0, 255]);
+        assert_eq!(copy.get_pixel(39, 7).0, [2, 4, 6, 255]);
+        app.cut_selection_with(|_, _| false);
+        assert_eq!(app.doc().unwrap().objs.len(), 2);
+        app.cut_selection_with(|_, _| true);
+        assert_eq!(app.doc().unwrap().objs.len(), 1);
+        app.undo();
+        assert_eq!(app.doc().unwrap().objs.len(), 2);
+    }
+
+    #[test]
+    fn wand_can_crop_one_pixel_and_invalid_strips_leave_objects_editable() {
+        let mut app = editor();
+        Arc::make_mut(&mut app.doc_mut().unwrap().base).put_pixel(
+            70,
+            50,
+            image::Rgba([7, 6, 5, 255]),
+        );
+        cover(&mut app);
+        app.set_tool(Tool::CutOut);
+        let rev = app.doc().unwrap().rev;
+        for (start, end) in [
+            ([-10., 2.], [-1., 2.]),
+            ([1., -8.], [1., 80.]),
+            ([100., 2.], [140., 2.]),
+        ] {
+            app.apply_cut_out(start, end);
+        }
+        assert_eq!(app.doc().unwrap().rev, rev);
+        assert_eq!(app.doc().unwrap().objs.len(), 1);
+        app.set_tool(Tool::MagicWand);
+        app.wand_at([70., 50.], 0., false);
+        app.delete_pixsel();
+        assert_eq!(app.doc().unwrap().objs.len(), 1);
+        app.undo();
+        app.wand_at([70., 50.], 0., false);
+        app.crop_to_selection();
+        assert_eq!(app.doc().unwrap().base.dimensions(), (1, 1));
+        assert_eq!(app.doc().unwrap().base.get_pixel(0, 0).0, [7, 6, 5, 255]);
+        app.undo();
+        assert_eq!(app.doc().unwrap().base.dimensions(), (96, 64));
+    }
+
+    #[test]
+    fn editor_drag_uses_the_release_position_and_undo_restores_the_original() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+        let mut app = editor();
+        app.set_tool(Tool::Arrow);
+        let ctx = Context::default();
+        let mut frame = |events: Vec<Event>| {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 300.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.canvas(ctx),
+            );
+        };
+        let start = pos2(162., 128.);
+        let end = pos2(222., 158.);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![]);
+        frame(vec![Event::PointerMoved(start), button(start, true)]);
+        frame(vec![Event::PointerMoved(pos2(190., 140.))]);
+        frame(vec![Event::PointerMoved(end), button(end, false)]);
+        let ObjKind::Arrow { a, b } = app.doc().unwrap().objs[0].kind else {
+            panic!()
+        };
+        assert_eq!([b[0] - a[0], b[1] - a[1]], [60., 30.]);
+        app.undo();
+        assert!(app.doc().unwrap().objs.is_empty());
+        app.redo();
+        assert_eq!(app.doc().unwrap().objs.len(), 1);
+    }
+
+    #[test]
+    fn text_reedit_preserves_cursor_line_breaks_and_forms_one_undo_step() {
+        use egui::{Event, Key, Modifiers, RawInput};
+        let mut app = editor();
+        let idx = app.push_obj(
+            ObjKind::Text {
+                r: [4., 4., 90., 32.],
+                text: "Grüße".into(),
+            },
+            Style::default(),
+        );
+        app.edit_existing_text(idx);
+        let ctx = Context::default();
+        let key = |key, modifiers| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let frame = |app: &mut App, events: Vec<Event>, modifiers: Modifiers| {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600., 400.))),
+                    events,
+                    modifiers,
+                    ..Default::default()
+                },
+                |ctx| app.canvas(ctx),
+            );
+        };
+        let none = Modifiers::NONE;
+        frame(&mut app, vec![], none);
+        frame(&mut app, vec![key(Key::Home, none)], none);
+        frame(&mut app, vec![Event::Text("Test".into())], none);
+        frame(
+            &mut app,
+            vec![key(Key::Enter, Modifiers::SHIFT)],
+            Modifiers::SHIFT,
+        );
+        assert_eq!(app.editing_text, Some(idx));
+        frame(&mut app, vec![key(Key::Enter, none)], none);
+        assert_eq!(app.editing_text, None);
+        assert!(
+            matches!(&app.docs[0].objs[0].kind, ObjKind::Text { text, .. } if text == "Test\nGrüße")
+        );
+        app.undo();
+        assert!(matches!(&app.docs[0].objs[0].kind, ObjKind::Text { text, .. } if text == "Grüße"));
+    }
+
+    #[test]
+    fn tall_capture_fits_and_cursor_zoom_stays_anchored() {
+        let mut app = editor();
+        app.add_doc(RgbaImage::new(8, 32000), None);
+        let ctx = Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640., 400.))),
+            max_texture_side: Some(4096),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| app.canvas(ctx));
+        assert!(app.zoom * 32000. <= app.canvas_rect.height());
+        let point = app.canvas_rect.center();
+        let relative = (point - app.canvas_rect.min - app.pan) / app.zoom;
+        app.zoom_at(1.25, point);
+        let anchored = (point - app.canvas_rect.min - app.pan) / app.zoom;
+        assert!((relative - anchored).length() < 0.01);
+    }
+
+    #[test]
+    fn drawing_tools_survive_history_and_project_roundtrip() {
+        let dir = crate::util::test_dir("editor-roundtrip");
+        let path = dir.join("Zeichenprobe Ä.2.scraft");
+        for tool in [
+            Tool::Arrow,
+            Tool::Line,
+            Tool::Pen,
+            Tool::Shape,
+            Tool::Highlight,
+            Tool::Callout,
+            Tool::Text,
+            Tool::Stamp,
+            Tool::Step,
+            Tool::Cursor,
+            Tool::Blur,
+            Tool::Magnify,
+            Tool::Simplify,
+        ] {
+            let mut app = editor();
+            let original = RgbaImage::from_fn(96, 64, |x, y| {
+                image::Rgba([(x * 2) as u8, (y * 3) as u8, ((x + y) % 2 * 255) as u8, 255])
+            });
+            app.docs[0].base = Arc::new(original.clone());
+            app.set_tool(tool);
+            if matches!(tool, Tool::Step | Tool::Cursor | Tool::Stamp) {
+                app.on_click([40., 25.], false);
+            } else {
+                app.on_press([12., 10.], false);
+                app.on_drag([76., 49.], false);
+                app.on_release();
+            }
+            assert_eq!(app.docs[0].objs[0].tool(), tool);
+            if let Some(text) = app.docs[0].objs[0].text_mut() {
+                *text = "Übung".into();
+            }
+            let expected = app.flattened().unwrap();
+            assert!(expected != original, "{tool:?} left the image unchanged");
+            app.undo();
+            assert_eq!(app.flattened().unwrap(), original);
+            app.redo();
+            assert_eq!(app.flattened().unwrap(), expected);
+            app.write_to(path.clone());
+            assert!(!app.docs[0].dirty(), "{tool:?}: {}", app.status);
+            let (base, objs) = crate::util::load_project(&path).unwrap();
+            assert_eq!(base, original);
+            assert_eq!(objs[0].tool(), tool);
+            assert_eq!(render::flatten(&base, &objs), expected);
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 }

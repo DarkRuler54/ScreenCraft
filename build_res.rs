@@ -11,7 +11,7 @@ fn push_u32(v: &mut Vec<u8>, x: u32) {
     v.extend_from_slice(&x.to_le_bytes());
 }
 fn align4(v: &mut Vec<u8>) {
-    while v.len() % 4 != 0 {
+    while !v.len().is_multiple_of(4) {
         v.push(0);
     }
 }
@@ -38,7 +38,7 @@ fn entry(out: &mut Vec<u8>, typ: u16, name: u16, lang: u16, data: &[u8]) {
 
 fn icon_dib(rgba: &[u8], s: u32) -> Vec<u8> {
     let mut d = Vec::new();
-    let mask_row = ((s + 31) / 32) * 4;
+    let mask_row = s.div_ceil(32) * 4;
     push_u32(&mut d, 40);
     push_u32(&mut d, s);
     push_u32(&mut d, s * 2);
@@ -55,7 +55,7 @@ fn icon_dib(rgba: &[u8], s: u32) -> Vec<u8> {
             d.extend_from_slice(&[rgba[i + 2], rgba[i + 1], rgba[i], rgba[i + 3]]);
         }
     }
-    d.extend(std::iter::repeat(0u8).take((mask_row * s) as usize));
+    d.extend(std::iter::repeat_n(0u8, (mask_row * s) as usize));
     d
 }
 

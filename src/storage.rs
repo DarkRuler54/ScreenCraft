@@ -1,14 +1,51 @@
 //! Explicit exports, opt-in library writes and safe close handling.
-use crate::app::{App, Msg, Page};
+use crate::app::{App, Page};
 use crate::doc::DocKind;
 use crate::util;
 use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use std::path::Path;
 
+pub struct LibrarySave {
+    rev: u64,
+    job: std::thread::JoinHandle<Result<(), String>>,
+}
+
 impl App {
-    fn wait_for_save(&mut self, i: usize) {
-        if let Some(job) = self.saving.remove(&self.docs[i].id) {
-            let _ = job.join();
+    // Collect each write exactly once. A queued completion for an older revision
+    // must never replace a manual save, or mark an undone edit as saved.
+    pub(crate) fn wait_for_save(&mut self, i: usize) {
+        let Some(save) = self.saving.remove(&self.docs[i].id) else {
+            return;
+        };
+        self.lib_dirty = true;
+        self.lib_thumbs.clear();
+        self.lib_requested.clear();
+        match save
+            .job
+            .join()
+            .unwrap_or_else(|_| Err("Speichervorgang abgebrochen".into()))
+        {
+            Ok(()) => self.docs[i].saved_rev = save.rev,
+            Err(e) => {
+                self.settings.auto_library = false;
+                self.settings_dirty = true;
+                self.set_status(format!("Bibliothek nicht verfügbar. Automatik aus. {e}"));
+            }
+        }
+    }
+
+    pub(crate) fn finish_library_saves(&mut self) {
+        if self.saving.is_empty() {
+            return;
+        }
+        for i in 0..self.docs.len() {
+            if self
+                .saving
+                .get(&self.docs[i].id)
+                .is_some_and(|s| s.job.is_finished())
+            {
+                self.wait_for_save(i);
+            }
         }
     }
 
@@ -38,13 +75,9 @@ impl App {
             d.objs.clone(),
             d.lib_path.clone(),
         );
-        let tx = self.tx.clone();
-        let job = std::thread::spawn(move || {
-            let result =
-                util::save_library_image(&path, &base, &objs).map(|img| util::thumb(&img, 160));
-            let _ = tx.send(Msg::Saved { id, rev, result });
-        });
-        self.saving.insert(id, job);
+        let job =
+            std::thread::spawn(move || util::save_library_image(&path, &base, &objs).map(|_| ()));
+        self.saving.insert(id, LibrarySave { rev, job });
     }
 
     fn save_to_library(&mut self, i: usize) -> Result<(), String> {
@@ -125,7 +158,10 @@ impl App {
     }
 
     pub fn remove_entry(&mut self, path: &Path, files: &[std::path::PathBuf]) {
-        if path.parent() != Some(self.settings.library().as_path()) {
+        if path.parent() != Some(self.settings.library().as_path())
+            || files != util::library_files(path)
+        {
+            self.set_status("Die Dateiliste hat sich geändert. Bitte erneut prüfen.");
             return;
         }
         let stem = path.with_extension("");
@@ -144,6 +180,10 @@ impl App {
             .collect();
         for &i in &affected {
             self.wait_for_save(i);
+        }
+        if files != util::library_files(path) {
+            self.set_status("Die Dateiliste hat sich geändert. Bitte erneut prüfen.");
+            return;
         }
         self.lib_requested.clear();
         self.lib_thumbs.clear();

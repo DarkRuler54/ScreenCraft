@@ -19,7 +19,7 @@ enum Page {
     Welcome,
     Options,
     Working,
-    Done,
+    Done(Option<PathBuf>),
     Failed(String),
     UninstallAsk,
     UninstallDone(Option<String>),
@@ -331,7 +331,7 @@ impl eframe::App for Setup {
                                 egui::Button::new("Bitte warten …").min_size(vec2(110.0, 30.0)),
                             );
                         }
-                        Page::Done => {
+                        Page::Done(_) => {
                             if primary(ui, "Fertigstellen").clicked() {
                                 if self.launch {
                                     launch_app(&self.opts.dir);
@@ -348,6 +348,12 @@ impl eframe::App for Setup {
                             }
                             if primary(ui, "Erneut versuchen").clicked() {
                                 next = Some(Page::Working);
+                            }
+                            if ui.button("‹ Zurück").clicked() {
+                                if self.update {
+                                    self.opts.dir = default_dir();
+                                }
+                                next = Some(Page::Options);
                             }
                         }
                         Page::UninstallAsk => {
@@ -437,16 +443,20 @@ impl eframe::App for Setup {
                             r
                         };
                         next = Some(match res {
-                            Ok(_) => Page::Done,
+                            Ok(backup) => Page::Done(backup),
                             Err(e) => Page::Failed(e),
                         });
                     }
                     ctx.request_repaint();
                 }
-                Page::Done => {
+                Page::Done(backup) => {
                     ui.label(RichText::new("Installation abgeschlossen").size(22.0).strong());
                     ui.add_space(12.0);
                     ui.label(format!("ScreenCraft wurde in {} installiert.", self.opts.dir.display()));
+                    if let Some(dir) = backup {
+                        ui.add_space(8.0);
+                        ui.label(format!("Gesicherte Dateien der vorherigen Installation finden Sie in {}.", dir.display()));
+                    }
                     ui.add_space(8.0);
                     ui.label("Starten Sie eine Aufnahme mit der Druck-Taste oder über den roten Knopf „Aufnahme“.");
                     ui.add_space(8.0);
@@ -459,7 +469,7 @@ impl eframe::App for Setup {
                     ui.add_space(12.0);
                     ui.label(e);
                     ui.add_space(8.0);
-                    ui.label(RichText::new("Schließen Sie ScreenCraft, falls es noch läuft, und versuchen Sie es erneut.").color(dim));
+                    ui.label(RichText::new("Schließen Sie ScreenCraft, falls es noch läuft. Mit „Zurück“ können Sie die Optionen ändern.").color(dim));
                 }
                 Page::UninstallAsk => {
                     ui.label(RichText::new("ScreenCraft deinstallieren").size(22.0).strong());

@@ -22,8 +22,10 @@ pub fn sample_image() -> RgbaImage {
         id,
     )
     .unwrap();
-    let mut p = Paint::default();
-    p.shader = g;
+    let p = Paint {
+        shader: g,
+        ..Default::default()
+    };
     pm.fill_rect(
         Rect::from_xywh(0.0, 0.0, w as f32, h as f32).unwrap(),
         &p,

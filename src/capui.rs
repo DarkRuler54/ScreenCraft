@@ -23,6 +23,20 @@ enum OverlayAction {
     Ocr([i32; 4]),
 }
 
+fn recording_bar(r: ScreenRect, mon: ScreenRect, ppp: f32) -> Rect {
+    let left = mon.x as f32 / ppp;
+    let top = mon.y as f32 / ppp;
+    let width = (mon.w as f32 / ppp).clamp(1.0, 480.0);
+    let right = left + mon.w as f32 / ppp;
+    let bottom = top + mon.h as f32 / ppp;
+    let center = (r.x as f32 + r.w as f32 / 2.0) / ppp;
+    let above = r.y as f32 / ppp - 58.0;
+    let below = (r.y + r.h) as f32 / ppp + 8.0;
+    let x = (center - width / 2.0).min(right - width).max(left);
+    let y = if above >= top { above } else { below };
+    Rect::from_min_size(pos2(x, y.min(bottom - 60.0).max(top)), vec2(width, 48.0))
+}
+
 impl App {
     pub fn capture_window(&mut self, ctx: &Context) {
         if !self.capture_open {
@@ -243,11 +257,15 @@ impl App {
             }
             return;
         }
-        let tex = ctx.load_texture(
-            "overlay",
-            util::to_color_image(&g.img),
-            egui::TextureOptions::NEAREST,
-        );
+        // Respect the graphics backend's texture limit. Selection geometry,
+        // the colour picker and exported pixels still use the original grab.
+        let max_side = ctx.input(|i| i.max_texture_side) as u32;
+        let preview = if g.img.width().max(g.img.height()) > max_side {
+            util::to_color_image(&util::thumb(&g.img, max_side))
+        } else {
+            util::to_color_image(&g.img)
+        };
+        let tex = ctx.load_texture("overlay", preview, egui::TextureOptions::NEAREST);
         self.overlay = Some(Overlay {
             grab: g,
             tex,
@@ -342,7 +360,7 @@ impl App {
     fn start_scrolling(&mut self, ctx: &Context, r: ScreenRect, opts: CaptureOpts) {
         self.cap_busy = true;
         self.set_status(
-            "Bildlaufaufnahme läuft … (Esc in ScreenCraft bricht nicht ab; bitte warten)",
+            "Bildlaufaufnahme läuft … Zum Stoppen den Mauszeiger aus dem Bereich bewegen.",
         );
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.scroll_cancel = Some(cancel.clone());
@@ -390,25 +408,28 @@ impl App {
             return;
         }
         let clipboard = opts.clipboard || opts.share == ShareTo::Clipboard;
-        let mut failed = clipboard && !self.copy_image(&img);
+        let copy_failed = clipboard && !self.copy_image(&img);
+        let mut failed = copy_failed;
         if opts.share == ShareTo::File {
-            let fmt = if self.settings.save_format == SaveFormat::Scraft {
-                SaveFormat::Png
-            } else {
-                self.settings.save_format
-            };
+            let fmt = self.settings.save_format;
             let path = util::unique_base(&self.settings.output_dir(), &self.settings.file_prefix)
                 .with_extension(fmt.ext());
-            match util::save_image(&img, &path, fmt, self.settings.jpeg_quality) {
-                Ok(_) if failed => self.set_status(
-                    "Datei gespeichert. Kopieren in die Zwischenablage fehlgeschlagen.",
-                ),
-                Ok(_) => self.set_status(format!("Gespeichert: {}", path.display())),
+            let result = if fmt == SaveFormat::Scraft {
+                util::save_project(&path, &img, &[])
+            } else {
+                util::save_image(&img, &path, fmt, self.settings.jpeg_quality)
+            };
+            let mut message = match result {
+                Ok(()) => format!("Gespeichert: {}", path.display()),
                 Err(e) => {
                     failed = true;
-                    self.set_status(format!("Speichern fehlgeschlagen: {}", e));
+                    format!("Speichern fehlgeschlagen: {e}")
                 }
+            };
+            if copy_failed {
+                message = format!("{} · {message}", self.status);
             }
+            self.set_status(message);
         }
         if !failed && !opts.preview {
             // A clipboard-only or file-only preset must not generate a second
@@ -419,13 +440,8 @@ impl App {
             if self.settings.auto_library {
                 let lib = self.settings.library();
                 let base = util::unique_base(&lib, &self.settings.file_prefix);
-                match util::save_image(
-                    &img,
-                    &base.with_extension("png"),
-                    SaveFormat::Png,
-                    self.settings.jpeg_quality,
-                ) {
-                    Ok(()) => {
+                match util::save_library_image(&base, &img, &[]) {
+                    Ok(_) => {
                         self.lib_dirty = true;
                         self.set_status("Aufnahme in der Bibliothek gespeichert");
                         return;
@@ -443,14 +459,17 @@ impl App {
 
     fn start_recording(&mut self, ctx: &Context, r: ScreenRect, opts: &CaptureOpts) {
         if r.w < 8 || r.h < 8 {
+            self.focus_after_capture = true;
             self.set_status("Bereich zu klein für eine Videoaufnahme");
             return;
         }
         let (restore, maximized) = ctx.input(|i| {
-            (
-                i.viewport().outer_rect,
-                i.viewport().maximized.unwrap_or(false),
-            )
+            let vp = i.viewport();
+            let restore = vp
+                .outer_rect
+                .zip(vp.inner_rect)
+                .map(|(outer, inner)| Rect::from_min_size(outer.min, inner.size()));
+            (restore, vp.maximized.unwrap_or(false))
         });
         let path = self
             .settings
@@ -472,19 +491,8 @@ impl App {
             finishing: false,
         });
         // the main window becomes a small recording bar that is left out of the recording
-        let ppp = ctx
-            .input(|i| i.viewport().native_pixels_per_point)
-            .unwrap_or(1.0)
-            .max(0.5);
-        let mon = capture::monitor_at_cursor();
-        let bar_w = 480.0;
-        let x = (r.x as f32 + r.w as f32 / 2.0) / ppp - bar_w / 2.0;
-        let above = r.y as f32 / ppp - 58.0;
-        let y = if above > mon.y as f32 / ppp {
-            above
-        } else {
-            ((r.y + r.h) as f32 / ppp + 8.0).min((mon.y + mon.h) as f32 / ppp - 60.0)
-        };
+        let mon = capture::monitor_at(r.x + r.w / 2, r.y + r.h / 2);
+        let bar = recording_bar(r, mon, ctx.pixels_per_point());
         if maximized {
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
         }
@@ -493,8 +501,8 @@ impl App {
             egui::WindowLevel::AlwaysOnTop,
         ));
         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(vec2(1.0, 1.0)));
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(bar_w, 48.0)));
-        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos2(x, y)));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(bar.size()));
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(bar.min));
         capture::exclude_from_capture(self.hwnd, true);
     }
 
@@ -510,10 +518,7 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(vec2(900.0, 560.0)));
         if let Some(r) = ru.restore {
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(r.min));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(
-                r.width(),
-                (r.height() - 32.0).max(400.0),
-            )));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(r.size()));
         } else {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(1280.0, 800.0)));
         }
@@ -605,12 +610,16 @@ impl App {
                                 .monospace(),
                         );
                         let frames = rec.frames.load(Ordering::Relaxed);
-                        ui.label(
-                            RichText::new(format!("{} / {} Bilder", frames, rec.limit))
-                                .color(p.text_dim)
-                                .size(11.0),
-                        )
-                        .on_hover_text("Bei Erreichen des Limits endet die Aufnahme automatisch.");
+                        if ui.available_width() >= 310.0 {
+                            ui.label(
+                                RichText::new(format!("{} / {} Bilder", frames, rec.limit))
+                                    .color(p.text_dim)
+                                    .size(11.0),
+                            )
+                            .on_hover_text(
+                                "Bei Erreichen des Limits endet die Aufnahme automatisch.",
+                            );
+                        }
                         stop |= frames >= rec.limit;
                         ui.separator();
                         if ui
@@ -639,16 +648,20 @@ impl App {
                 });
             });
         let ru = self.rec.as_mut().unwrap();
-        let Some(rec) = &mut ru.rec else {
-            if cancel {
-                self.end_recording_window(ctx);
-                self.rec = None;
-                self.set_status("Videoaufnahme abgebrochen");
+        if cancel && !ru.finishing {
+            // Drop the reply too. A source error could already have queued a
+            // recovered clip in the same frame the user clicked Discard.
+            if let Some(rec) = &ru.rec {
+                rec.finish(true);
             }
+            self.end_recording_window(ctx);
+            self.rec = None;
+            self.set_status("Videoaufnahme verworfen");
             return;
-        };
-        if (cancel || stop) && !ru.finishing {
-            rec.finish(cancel);
+        }
+        let Some(rec) = &mut ru.rec else { return };
+        if stop && !ru.finishing {
+            rec.finish(false);
             ru.finishing = true;
         } else if toggle_pause && !ru.finishing {
             rec.toggle_pause();
@@ -734,19 +747,6 @@ fn lasso_crop(img: &RgbaImage, pts: &[P]) -> RgbaImage {
         }
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn freehand_selection_removes_excluded_pixel_data() {
-        let source = RgbaImage::from_pixel(8, 8, image::Rgba([90, 60, 30, 255]));
-        let result = lasso_crop(&source, &[[0.0, 0.0], [8.0, 0.0], [0.0, 8.0]]);
-        assert_eq!(result.get_pixel(1, 1).0, [90, 60, 30, 255]);
-        assert_eq!(result.get_pixel(7, 7).0, [0; 4]);
-    }
 }
 
 /// The selection overlay drawn over the frozen screen picture.
@@ -860,7 +860,8 @@ fn overlay_ui(ctx: &Context, ov: &mut Overlay, magnifier: bool, crosshair: bool)
                 }
             }
             if resp.clicked() && ov.sel.is_none() && !freehand {
-                chosen = Some(hover_win.unwrap_or([0, 0, iw as i32, ih as i32]));
+                // A miss must never silently turn a window or region into a full-screen capture.
+                chosen = hover_win;
             }
             if let Some(r) = chosen {
                 match (ov.opts.mode, ov.opts.selection) {
@@ -1034,7 +1035,7 @@ fn overlay_ui(ctx: &Context, ov: &mut Overlay, magnifier: bool, crosshair: bool)
                     (_, SelMode::Window) => "Fenster anklicken · Esc = Abbrechen",
                     (_, SelMode::Freehand) => "Freihand-Bereich umfahren · Esc = Abbrechen",
                     (_, SelMode::Scrolling) => {
-                        "Fenster oder Bereich zum Scrollen wählen · Esc = Abbrechen"
+                        "Bereich wählen · Maus aus dem Bereich bewegen = Bildlauf stoppen · Esc = Abbrechen"
                     }
                     (_, SelMode::Ocr) => "Bereich mit Text wählen · Esc = Abbrechen",
                     (CapMode::Video, _) => {
@@ -1061,12 +1062,13 @@ fn overlay_ui(ctx: &Context, ov: &mut Overlay, magnifier: bool, crosshair: bool)
                     to_scr([r[0] as f32, r[1] as f32]),
                     to_scr([r[2] as f32, r[3] as f32]),
                 );
-                let bw = 420.0;
+                let bw = (rect.width() - 8.0).clamp(1.0, 420.0);
+                let height = if bw < 420.0 { 90.0 } else { 46.0 };
                 let mut tp = pos2(cr.center().x - bw / 2.0, cr.bottom() + 10.0);
-                if tp.y + 46.0 > rect.bottom() {
-                    tp.y = (cr.bottom() - 56.0).max(rect.top() + 4.0);
+                if tp.y + height > rect.bottom() {
+                    tp.y = (cr.bottom() - height - 10.0).max(rect.top() + 4.0);
                 }
-                tp.x = tp.x.clamp(rect.left() + 4.0, rect.right() - bw - 4.0);
+                tp.x = tp.x.min(rect.right() - bw - 4.0).max(rect.left() + 4.0);
                 egui::Area::new(egui::Id::new("aio_bar"))
                     .fixed_pos(tp)
                     .order(egui::Order::Foreground)
@@ -1076,7 +1078,8 @@ fn overlay_ui(ctx: &Context, ov: &mut Overlay, magnifier: bool, crosshair: bool)
                             .corner_radius(8.0)
                             .inner_margin(egui::Margin::same(6))
                             .show(ui, |ui| {
-                                ui.horizontal(|ui| {
+                                ui.set_max_width((bw - 12.0).max(1.0));
+                                ui.horizontal_wrapped(|ui| {
                                     let b = |ui: &mut egui::Ui, s: &str| {
                                         ui.add(
                                             egui::Button::new(
@@ -1110,4 +1113,278 @@ fn overlay_ui(ctx: &Context, ov: &mut Overlay, magnifier: bool, crosshair: bool)
             }
         });
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Pos2};
+
+    fn selection(ctx: &Context, mode: CapMode, selection: SelMode) -> Overlay {
+        let mut app = App::create(0, Settings::default(), None, None);
+        app.on_grabbed(
+            ctx,
+            Grab {
+                img: RgbaImage::from_pixel(1280, 960, image::Rgba([1, 2, 3, 255])),
+                origin: ScreenRect {
+                    x: -1280,
+                    y: 0,
+                    w: 1280,
+                    h: 960,
+                },
+                windows: vec![capture::WinInfo {
+                    rect: [-120, 80, 440, 1040],
+                }],
+            },
+            CaptureOpts {
+                mode,
+                selection,
+                ..Default::default()
+            },
+        );
+        app.overlay.unwrap()
+    }
+
+    // A highly scaled monitor. Drive the real widgets without a native desktop.
+    fn frame(ctx: &Context, ov: &mut Overlay, events: Vec<Event>) -> OverlayAction {
+        let mut action = OverlayAction::None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320., 240.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| action = overlay_ui(ctx, ov, true, true),
+        );
+        action
+    }
+
+    fn button(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn click_outside_window_never_substitutes_a_fullscreen_capture() {
+        for mode in [
+            SelMode::Window,
+            SelMode::Region,
+            SelMode::Menu,
+            SelMode::Ocr,
+            SelMode::Scrolling,
+        ] {
+            let ctx = Context::default();
+            let mut ov = selection(&ctx, CapMode::Image, mode);
+            frame(&ctx, &mut ov, vec![]);
+            let p = pos2(250., 110.);
+            frame(&ctx, &mut ov, vec![Event::PointerMoved(p), button(p, true)]);
+            assert!(
+                matches!(
+                    frame(&ctx, &mut ov, vec![button(p, false)]),
+                    OverlayAction::None
+                ),
+                "{mode:?}"
+            );
+            let p = pos2(40., 110.);
+            frame(&ctx, &mut ov, vec![Event::PointerMoved(p), button(p, true)]);
+            let actual = frame(&ctx, &mut ov, vec![button(p, false)]);
+            match (mode, actual) {
+                (SelMode::Ocr, OverlayAction::Ocr(r))
+                | (SelMode::Scrolling, OverlayAction::Scroll(r))
+                | (SelMode::Region | SelMode::Window | SelMode::Menu, OverlayAction::Image(r)) => {
+                    assert_eq!(r, [0, 80, 440, 960])
+                }
+                _ => panic!("missing window in {mode:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn compact_all_in_one_supports_reverse_drag_and_reselection() {
+        let ctx = Context::default();
+        let mut ov = selection(&ctx, CapMode::AllInOne, SelMode::Region);
+        let from = pos2(304., 226.);
+        let to = pos2(150., 80.);
+        for events in [
+            vec![],
+            vec![Event::PointerMoved(from), button(from, true)],
+            vec![Event::PointerMoved(to)],
+            vec![button(to, false)],
+            vec![],
+        ] {
+            assert!(matches!(frame(&ctx, &mut ov, events), OverlayAction::None));
+        }
+        assert_eq!(ov.sel, Some([600, 320, 1216, 904]));
+        let esc = Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert!(matches!(
+            frame(&ctx, &mut ov, vec![esc.clone()]),
+            OverlayAction::None
+        ));
+        assert!(ov.sel.is_none());
+        assert!(matches!(
+            frame(&ctx, &mut ov, vec![esc]),
+            OverlayAction::Cancel
+        ));
+    }
+
+    #[test]
+    fn overlay_texture_limit_does_not_change_the_selected_pixels() {
+        let ctx = Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                max_texture_side: Some(1024),
+                ..Default::default()
+            },
+            |_| {},
+        );
+        let mut ov = selection(&ctx, CapMode::Image, SelMode::Region);
+        assert_eq!(ov.tex.size(), [1024, 768]);
+        let from = pos2(20., 40.);
+        let to = pos2(250., 190.);
+        for events in [
+            vec![],
+            vec![Event::PointerMoved(from), button(from, true)],
+            vec![Event::PointerMoved(to)],
+        ] {
+            frame(&ctx, &mut ov, events);
+        }
+        let OverlayAction::Image(r) = frame(&ctx, &mut ov, vec![button(to, false)]) else {
+            panic!("expected region capture")
+        };
+        assert_eq!(r, [80, 160, 1000, 760]);
+        assert_eq!(crop_px(&ov.grab.img, r).dimensions(), (920, 600));
+    }
+
+    #[test]
+    fn recording_controls_stay_on_the_target_monitor_near_all_edges() {
+        for (x, y, w, h, ppp) in [
+            (0, 0, 1920, 1080, 1.0),
+            (-1600, -180, 1600, 900, 1.5),
+            (-640, 0, 640, 480, 2.0),
+        ] {
+            let mon = ScreenRect { x, y, w, h };
+            let screen =
+                Rect::from_min_size(pos2(x as f32, y as f32), vec2(w as f32, h as f32)) / ppp;
+            for x in [mon.x, mon.x + w - 24] {
+                for y in [mon.y, mon.y + h - 24] {
+                    let bar = recording_bar(ScreenRect { x, y, w: 24, h: 24 }, mon, ppp);
+                    assert!(screen.expand(0.01).contains_rect(bar));
+                    assert_eq!(bar.height(), 48.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn file_preset_recovers_unsaved_image_in_editor_on_output_error() {
+        let dir = util::test_dir("capture-path-error");
+        let blocked = dir.join("ausgabe");
+        std::fs::write(&blocked, b"existing file").unwrap();
+        let settings = Settings {
+            auto_dir: Some(blocked.clone()),
+            library_dir: Some(dir.join("library")),
+            ..Default::default()
+        };
+        let mut app = App::create(0, settings, None, None);
+        let opts = CaptureOpts {
+            mode: CapMode::Image,
+            preview: false,
+            share: ShareTo::File,
+            ..Default::default()
+        };
+        let img = RgbaImage::from_pixel(24, 16, image::Rgba([1, 2, 3, 255]));
+        app.finish_image(img.clone(), &opts);
+        assert!(app.status.contains("fehlgeschlagen"));
+        assert!(app.doc().unwrap().dirty());
+        assert_eq!(*app.doc().unwrap().base, img);
+        assert_eq!(std::fs::read(&blocked).unwrap(), b"existing file");
+        std::fs::remove_file(blocked).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn file_preset_preserves_selected_format_and_skips_automatic_library() {
+        let dir = util::test_dir("capture-project");
+        let export = dir.join("ausgabe");
+        let library = dir.join("bibliothek");
+        let settings = Settings {
+            save_format: SaveFormat::Scraft,
+            auto_library: true,
+            library_dir: Some(library.clone()),
+            auto_dir: Some(export.clone()),
+            ..Default::default()
+        };
+        let mut app = App::create(0, settings, None, None);
+        let opts = CaptureOpts {
+            mode: CapMode::Image,
+            preview: false,
+            share: ShareTo::File,
+            ..Default::default()
+        };
+        let img = RgbaImage::from_pixel(24, 16, image::Rgba([1, 2, 3, 255]));
+        app.finish_image(img.clone(), &opts);
+        app.autosave();
+        assert!(app.docs.is_empty() && app.saving.is_empty() && !library.exists());
+        let paths: Vec<_> = std::fs::read_dir(&export)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].extension().unwrap(), "scraft");
+        assert_eq!(util::load_project(&paths[0]).unwrap().0, img);
+        std::fs::remove_file(&paths[0]).unwrap();
+        std::fs::remove_dir(&export).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn capture_to_library_without_preview_keeps_project_and_png() {
+        let dir = util::test_dir("capture-library");
+        let settings = Settings {
+            auto_library: true,
+            library_dir: Some(dir.clone()),
+            ..Default::default()
+        };
+        let mut app = App::create(0, settings, None, None);
+        let img = RgbaImage::from_pixel(24, 16, image::Rgba([1, 2, 3, 255]));
+        app.finish_image(
+            img.clone(),
+            &CaptureOpts {
+                preview: false,
+                ..Default::default()
+            },
+        );
+        assert!(app.docs.is_empty());
+        let entries = util::list_library(&dir);
+        assert_eq!(entries.len(), 1);
+        let path = &entries[0].base;
+        assert_eq!(path.extension().unwrap(), "scraft");
+        assert_eq!(util::load_project(path).unwrap().0, img);
+        assert_eq!(
+            image::open(path.with_extension("png")).unwrap().to_rgba8(),
+            img
+        );
+        for file in util::library_files(path) {
+            std::fs::remove_file(file).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn freehand_selection_removes_excluded_pixel_data() {
+        let source = RgbaImage::from_pixel(8, 8, image::Rgba([90, 60, 30, 255]));
+        let result = lasso_crop(&source, &[[0.0, 0.0], [8.0, 0.0], [0.0, 8.0]]);
+        assert_eq!(result.get_pixel(1, 1).0, [90, 60, 30, 255]);
+        assert_eq!(result.get_pixel(7, 7).0, [0; 4]);
+    }
 }
